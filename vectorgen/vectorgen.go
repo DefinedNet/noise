@@ -7,39 +7,41 @@ import (
 	"io"
 	"os"
 
-	. "github.com/DefinedNet/noise"
+	"github.com/DefinedNet/noise"
 )
 
 func main() {
-	for _, cipher := range []CipherFunc{CipherAESGCM, CipherChaChaPoly} {
-		for _, hash := range []HashFunc{HashSHA256, HashSHA512, HashBLAKE2b, HashBLAKE2s} {
-			for _, handshake := range []HandshakePattern{
-				HandshakeNN,
-				HandshakeKN,
-				HandshakeNK,
-				HandshakeKK,
-				HandshakeNX,
-				HandshakeKX,
-				HandshakeXN,
-				HandshakeIN,
-				HandshakeXK,
-				HandshakeIK,
-				HandshakeXX,
-				HandshakeIX,
-				HandshakeN,
-				HandshakeK,
-				HandshakeX,
+	for _, cipher := range []noise.CipherFunc{noise.CipherAESGCM, noise.CipherChaChaPoly} {
+		for _, hash := range []noise.HashFunc{noise.HashSHA256, noise.HashSHA512, noise.HashBLAKE2b, noise.HashBLAKE2s} {
+			for _, handshake := range []noise.HandshakePattern{
+				noise.HandshakeNN,
+				noise.HandshakeKN,
+				noise.HandshakeNK,
+				noise.HandshakeKK,
+				noise.HandshakeNX,
+				noise.HandshakeKX,
+				noise.HandshakeXN,
+				noise.HandshakeIN,
+				noise.HandshakeXK,
+				noise.HandshakeIK,
+				noise.HandshakeXX,
+				noise.HandshakeIX,
+				noise.HandshakeN,
+				noise.HandshakeK,
+				noise.HandshakeX,
 			} {
 				for _, prologue := range []bool{false, true} {
 					for _, payloads := range []bool{false, true} {
 						for pskPlacement := -1; pskPlacement <= len(handshake.Messages); pskPlacement++ {
 							writeHandshake(
 								os.Stdout,
-								NewCipherSuite(DH25519, cipher, hash),
+								noise.NewCipherSuite(noise.DH25519, cipher, hash),
 								handshake, pskPlacement,
 								pskPlacement >= 0, prologue, payloads,
 							)
-							fmt.Fprintln(os.Stdout)
+							if _, err := fmt.Fprintln(os.Stdout); err != nil {
+								panic(err)
+							}
 						}
 					}
 				}
@@ -64,7 +66,7 @@ const (
 	key4 = "4142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f60"
 )
 
-func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacement int, hasPSK, hasPrologue, payloads bool) {
+func writeHandshake(out io.Writer, cs noise.CipherSuite, h noise.HandshakePattern, pskPlacement int, hasPSK, hasPrologue, payloads bool) {
 	var prologue, psk []byte
 	if hasPrologue {
 		prologue = []byte("notsecret")
@@ -77,7 +79,7 @@ func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacem
 	staticR, _ := cs.GenerateKeypair(hexReader(key1))
 	ephR, _ := cs.GenerateKeypair(hexReader(key2))
 
-	configI := Config{
+	configI := noise.Config{
 		CipherSuite:           cs,
 		Random:                hexReader(key3),
 		Pattern:               h,
@@ -95,27 +97,27 @@ func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacem
 		pskName = fmt.Sprintf("psk%d", pskPlacement)
 	}
 
-	fmt.Fprintf(out, "handshake=Noise_%s%s_%s\n", h.Name, pskName, cs.Name())
+	mustFprintf(out, "handshake=Noise_%s%s_%s\n", h.Name, pskName, cs.Name())
 
 	if len(h.Name) == 1 {
 		switch h.Name {
 		case "N":
 			configR.StaticKeypair = staticR
 			configI.PeerStatic = staticR.Public
-			fmt.Fprintf(out, "resp_static=%x\n", staticR.Private)
+			mustFprintf(out, "resp_static=%x\n", staticR.Private)
 		case "K":
 			configI.StaticKeypair = staticI
 			configR.PeerStatic = staticI.Public
 			configR.StaticKeypair = staticR
 			configI.PeerStatic = staticR.Public
-			fmt.Fprintf(out, "init_static=%x\n", staticI.Private)
-			fmt.Fprintf(out, "resp_static=%x\n", staticR.Private)
+			mustFprintf(out, "init_static=%x\n", staticI.Private)
+			mustFprintf(out, "resp_static=%x\n", staticR.Private)
 		case "X":
 			configI.StaticKeypair = staticI
 			configR.StaticKeypair = staticR
 			configI.PeerStatic = staticR.Public
-			fmt.Fprintf(out, "init_static=%x\n", staticI.Private)
-			fmt.Fprintf(out, "resp_static=%x\n", staticR.Private)
+			mustFprintf(out, "init_static=%x\n", staticI.Private)
+			mustFprintf(out, "resp_static=%x\n", staticR.Private)
 		}
 	} else {
 		switch h.Name[0] {
@@ -124,12 +126,12 @@ func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacem
 			if h.Name[0] == 'K' {
 				configR.PeerStatic = staticI.Public
 			}
-			fmt.Fprintf(out, "init_static=%x\n", staticI.Private)
+			mustFprintf(out, "init_static=%x\n", staticI.Private)
 		}
 		switch h.Name[1] {
 		case 'K', 'E', 'X', 'R':
 			configR.StaticKeypair = staticR
-			fmt.Fprintf(out, "resp_static=%x\n", staticR.Private)
+			mustFprintf(out, "resp_static=%x\n", staticR.Private)
 			switch h.Name[1] {
 			case 'K':
 				configI.PeerStatic = staticR.Public
@@ -137,24 +139,24 @@ func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacem
 				configR.EphemeralKeypair = ephR
 				configI.PeerEphemeral = ephR.Public
 				configI.PeerStatic = staticR.Public
-				fmt.Fprintf(out, "resp_ephemeral=%x\n", ephR.Private)
+				mustFprintf(out, "resp_ephemeral=%x\n", ephR.Private)
 			}
 		}
 	}
 
-	fmt.Fprintf(out, "gen_init_ephemeral=%s\n", key3)
-	fmt.Fprintf(out, "gen_resp_ephemeral=%s\n", key4)
+	mustFprintf(out, "gen_init_ephemeral=%s\n", key3)
+	mustFprintf(out, "gen_resp_ephemeral=%s\n", key4)
 	if len(prologue) > 0 {
-		fmt.Fprintf(out, "prologue=%x\n", prologue)
+		mustFprintf(out, "prologue=%x\n", prologue)
 	}
 	if len(psk) > 0 {
-		fmt.Fprintf(out, "preshared_key=%x\n", psk)
+		mustFprintf(out, "preshared_key=%x\n", psk)
 	}
 
-	hsI, _ := NewHandshakeState(configI)
-	hsR, _ := NewHandshakeState(configR)
+	hsI, _ := noise.NewHandshakeState(configI)
+	hsR, _ := noise.NewHandshakeState(configR)
 
-	var cs0, cs1 *CipherState
+	var cs0, cs1 *noise.CipherState
 	for i := range h.Messages {
 		writer, reader := hsI, hsR
 		if i%2 != 0 {
@@ -171,16 +173,22 @@ func writeHandshake(out io.Writer, cs CipherSuite, h HandshakePattern, pskPlacem
 		if err != nil {
 			panic(err)
 		}
-		fmt.Fprintf(out, "msg_%d_payload=%x\n", i, payload)
-		fmt.Fprintf(out, "msg_%d_ciphertext=%x\n", i, msg)
+		mustFprintf(out, "msg_%d_payload=%x\n", i, payload)
+		mustFprintf(out, "msg_%d_ciphertext=%x\n", i, msg)
 	}
 
 	payload0 := []byte("yellowsubmarine")
 	payload1 := []byte("submarineyellow")
-	fmt.Fprintf(out, "msg_%d_payload=%x\n", len(h.Messages), payload0)
+	mustFprintf(out, "msg_%d_payload=%x\n", len(h.Messages), payload0)
 	ciphertext0, _ := cs0.Encrypt(nil, nil, payload0)
-	fmt.Fprintf(out, "msg_%d_ciphertext=%x\n", len(h.Messages), ciphertext0)
-	fmt.Fprintf(out, "msg_%d_payload=%x\n", len(h.Messages)+1, payload1)
+	mustFprintf(out, "msg_%d_ciphertext=%x\n", len(h.Messages), ciphertext0)
+	mustFprintf(out, "msg_%d_payload=%x\n", len(h.Messages)+1, payload1)
 	ciphertext1, _ := cs1.Encrypt(nil, nil, payload1)
-	fmt.Fprintf(out, "msg_%d_ciphertext=%x\n", len(h.Messages)+1, ciphertext1)
+	mustFprintf(out, "msg_%d_ciphertext=%x\n", len(h.Messages)+1, ciphertext1)
+}
+
+func mustFprintf(w io.Writer, format string, a ...any) {
+	if _, err := fmt.Fprintf(w, format, a...); err != nil {
+		panic(err)
+	}
 }
