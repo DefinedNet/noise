@@ -1,0 +1,374 @@
+# Post-Quantum Hybrid Noise: Design Rationale
+
+This document explains why and how this fork of flynn/noise implements hybrid
+post-quantum handshake support.
+
+## Goal
+
+Provide hybrid post-quantum security for Nebula's Noise-based tunnel
+establishment by combining classical X25519 DH with [ML-KEM-768][fips-203],
+such that an attacker must break both algorithms to compromise a session.
+
+## Approach chosen: DH + KEM side by side in hybrid patterns
+
+We run X25519 DH and ML-KEM-768 as independent operations within the same
+handshake, combining their shared secrets via Noise's existing `MixKey`/HKDF.
+This is the same approach used by [OpenSSH][openssh-pq] and
+[TLS 1.3][tls-hybrid]: classical DH and post-quantum KEM operate
+independently, and the protocol's KDF combines their outputs.
+
+Handshake patterns carry composite keys (X25519 + ML-KEM) in the `e` and `s`
+tokens. Classical DH tokens (`ee`, `es`, `se`) operate on the X25519 portions.
+KEM tokens (`ekem`, `skem`) operate on the ML-KEM portions. Both mix shared
+secrets into the same chaining key. Six independent key agreement operations
+(3 DH + 2-3 KEM) provide defense in depth — an attacker must break all of
+them.
+
+### Security argument
+
+No single paper proves this hybrid construction end-to-end. Our security
+argument is composed:
+
+1. **Classical Noise** ([noiseprotocol.org][noise-spec]) — DH tokens (`ee`,
+   `es`, `se`) in our patterns are standard Noise operations. Their security
+   properties (forward secrecy, authentication) are well-established.
+
+2. **[KEM Combiners][kem-combiners]** (Giacon, Heuer, Poettering, PKC 2018) —
+   proves that combining independent key agreements is secure if at least one
+   component is [IND-CCA][ind-cca] secure. Since DH and KEM shared secrets are
+   mixed into the same chaining key via HKDF, the combined key is secure if
+   either X25519 or ML-KEM is unbroken.
+
+3. **[PQNoise][pqnoise]** (Angel et al., ACM CCS 2022) — proves that KEM
+   tokens (`ekem`/`skem`) are secure for any KEM in the [fACCE model][pqnoise-facce].
+   The paper is about post-quantum Noise, not hybrid patterns specifically.
+
+The composed argument: classical Noise proofs cover the DH operations, PQNoise
+proofs cover the KEM operations, and the KEM Combiners result guarantees that
+mixing both into the same chaining key can only strengthen the protocol. This
+is not a single end-to-end proof, but each component is independently
+published and peer-reviewed.
+
+### Deployed precedent
+
+This is the same fundamental approach used by major protocols adopting hybrid
+PQ today:
+
+- **[OpenSSH 10.0][openssh-pq]** uses `mlkem768x25519-sha256` as its
+  [default key exchange][openssh-default]. X25519 DH and ML-KEM run
+  independently; shared secrets are concatenated and fed into SSH's KDF per
+  [draft-ietf-sshm-mlkem-hybrid-kex][ssh-kex] (rev 10, in RFC Editor Queue).
+
+- **[TLS 1.3][tls-hybrid]** defines `X25519MLKEM768` in
+  [draft-ietf-tls-ecdhe-mlkem][tls-hybrid] (rev 04, Standards Track, in RFC
+  Editor Queue). X25519 ECDHE and ML-KEM run independently; shared secrets
+  are concatenated and processed through TLS 1.3's HKDF.
+
+- **[WireGuard + Rosenpass][rosenpass]** runs a separate PQ key exchange in
+  parallel and injects the result into WireGuard's
+  [pre-shared key slot][rosenpass-how]. Different architecture, same goal.
+
+### How shared secrets combine
+
+Each DH and KEM operation produces a shared secret that is mixed into Noise's
+chaining key. The chaining key is already bound to the protocol name
+(`Noise_XXhybrid_25519+MLKEM768_...`) and the full handshake transcript via
+`MixHash`. Domain separation is provided by the protocol's KDF, matching the
+[SSH][ssh-kex] and [TLS][tls-hybrid] approach.
+
+The two KEM tokens handle their shared secrets differently, following the
+[PQNoise paper][pqnoise] (Algorithm 1) and the [Clatter][clatter]
+implementation:
+
+- **`ekem`**: ciphertext is sent in cleartext and bound to the transcript via
+  `MixHash(ct)`. The shared secret is mixed via `MixKey(ss)`.
+- **`skem`**: ciphertext is encrypted via `EncryptAndHash(ct)` (when a key
+  exists). The shared secret is mixed via `MixKeyAndHash(ss)`, which provides
+  additional transcript binding by mixing into both the chaining key and the
+  handshake hash. This follows the [Clatter][clatter] implementation which
+  strengthens the paper's `ck.in()` with `MixKeyAndHash`.
+
+Note: the [IETF composite KEM draft][ietf-composite-kem]
+(draft-ietf-lamps-pq-composite-kem) defines a more complex combiner for
+`id-MLKEM768-X25519` that includes ciphertext and public key in the hash.
+That draft is designed for X.509 certificate-level KEM operations where
+protocol-level domain separation may not exist. It is more relevant to
+Nebula's *certificate format* than to the handshake. SSH and TLS — which, like
+Noise, are protocol-level key exchanges with their own KDFs — do not use that
+combiner.
+
+## Handshake patterns
+
+Composite keys (X25519 + ML-KEM) are carried by `e` and `s` tokens. KEM
+tokens are ordered before DH tokens within each message, following [PQNoise
+convention][pqnoise-asymmetry]. This ensures KEM-derived keys protect
+subsequent DH operations and encrypted tokens as an additional layer.
+
+### Hybrid IX (3 messages)
+
+Classical IX is 2 messages. The extra message provides full mutual PQ
+authentication via `skem` in both directions. The initiator sends both
+ephemeral and static keys in message 1 (no identity hiding).
+
+    -> e, s
+    <- ekem, skem, e, ee, se, s, es
+    -> skem
+
+Security properties:
+
+| Property                 | Classical (DH) | Post-quantum (KEM)  |
+|--------------------------|----------------|---------------------|
+| Forward secrecy          | `ee`           | `ekem`              |
+| Responder authentication | `es`           | `skem` (msg 2)      |
+| Initiator authentication | `se`           | `skem` (msg 3)      |
+
+### Hybrid XX (4 messages)
+
+Classical XX is 3 messages. The extra message provides full mutual PQ
+authentication. The initiator's static key is not sent until message 3,
+providing initiator identity hiding.
+
+    -> e
+    <- ekem, e, ee, s, es
+    -> skem, s, se
+    <- skem
+
+Security properties:
+
+| Property                 | Classical (DH) | Post-quantum (KEM)  |
+|--------------------------|----------------|---------------------|
+| Forward secrecy          | `ee`           | `ekem`              |
+| Responder authentication | `es`           | `skem` (msg 3)      |
+| Initiator authentication | `se`           | `skem` (msg 4)      |
+
+### Why not 3-message hybrid XX?
+
+A 3-message hybrid XX is possible by dropping the final `skem`:
+
+    -> e
+    <- ekem, e, ee, s, es
+    -> skem, s, se
+
+This provides PQ authentication of the responder but NOT the initiator. The
+initiator's identity is bound only by classical `se`. If a quantum computer
+breaks X25519, an attacker could impersonate the initiator (though not the
+responder, and past sessions remain confidential due to `ekem`). We chose the
+4-message pattern for full mutual PQ authentication.
+
+## Why this approach
+
+We evaluated three options:
+
+### Option 1: Pure PQNoise (ML-KEM only, no hybrid)
+
+Use the [PQNoise paper's][pqnoise] translation recipe to convert Noise
+patterns to PQNoise, with ML-KEM-768 as the sole KEM. No X25519 involved.
+
+- Directly [proven][pqnoise] by the PQNoise paper (fACCE model)
+- Post-quantum secure, but NOT hybrid: if ML-KEM is broken (it is relatively
+  new compared to ECDH), there is no classical fallback
+
+### Option 2: Composite DHKEM ("poor man's hybrid")
+
+Wrap X25519 in a [DHKEM construction][dhkem] (generate fresh ephemeral, ECDH,
+send ephemeral as "ciphertext") and combine with ML-KEM into a single
+composite KEM. Use PQNoise patterns with this composite KEM.
+
+- Hybrid: an attacker must break both X25519 and ML-KEM
+- Each KEM operation generates a redundant X25519 ephemeral key even though
+  the handshake already has X25519 keys from `e`/`s` tokens
+- PQNoise patterns omit the responder's `e` token, so the DHKEM ephemeral
+  serves as the responder's X25519 key — this is functionally equivalent
+  to option 3 but hidden inside the KEM abstraction
+
+### Option 3: DH + KEM side by side — chosen
+
+Run X25519 DH and ML-KEM as independent operations in the same pattern.
+Both sides send `e` (composite ephemeral keys). DH tokens use the X25519
+portions; KEM tokens use the ML-KEM portions.
+
+- Hybrid: an attacker must break both X25519 and ML-KEM
+- No redundant X25519 keys: DH reuses keys from `e`/`s` tokens, same as
+  classical Noise
+- More shared secrets mixed into the chaining key (6 vs 3 in option 2)
+- Matches [OpenSSH][openssh-pq] and [TLS 1.3][tls-hybrid] approach: DH and
+  KEM run independently, protocol KDF combines
+- ML-KEM ciphertexts are smaller (1,088 bytes vs 1,120 in option 2) because
+  they contain no X25519 ephemeral
+
+We chose option 3 because it is transparent about what operations are
+performed, avoids redundant cryptographic operations, and matches the
+approach deployed by SSH and TLS.
+
+## References
+
+### KEM Combiners (security of combining key agreements)
+
+- **Title**: KEM Combiners
+- **Authors**: Federico Giacon, Felix Heuer, Bertram Poettering
+- **Published**: PKC 2018
+- **Paper**: https://eprint.iacr.org/2018/024
+- **DOI**: https://link.springer.com/chapter/10.1007/978-3-319-76578-5_7
+- **Relevance**: Proves that combining independent key agreements is IND-CCA
+  secure if at least one component is. Formal basis for mixing DH and KEM
+  shared secrets into the same chaining key.
+
+### Security of Hybrid Key Encapsulation
+
+- **Title**: Security of Hybrid Key Encapsulation
+- **Authors**: Matthew Campagna, Adam Petcher
+- **Published**: 2020
+- **Paper**: https://eprint.iacr.org/2020/1364
+- **Relevance**: Proves security of hybrid KEM constructions where the
+  combined key is secure according to the strongest component. Additional
+  formal grounding for combining classical and post-quantum key agreement.
+
+### PQNoise (KEM token security)
+
+- **Title**: Post Quantum Noise
+- **Authors**: Yawning Angel, Benjamin Dowling, Andreas Hulsing, Peter Schwabe,
+  Florian Weber
+- **Published**: ACM CCS 2022
+- **Paper**: https://eprint.iacr.org/2022/539.pdf
+- **DOI**: https://dl.acm.org/doi/10.1145/3548606.3560577
+- **Relevance**: Defines `ekem`/`skem` tokens, proves security in the fACCE
+  model for any KEM. The paper is about post-quantum Noise, not hybrid
+  patterns specifically.
+
+### IETF Composite KEM (certificate-level, not used for handshake)
+
+- **Title**: Composite ML-KEM for Use in the Internet X.509 Public Key
+  Infrastructure and CMS
+- **Draft**: draft-ietf-lamps-pq-composite-kem (Standards Track)
+- **Link**: https://datatracker.ietf.org/doc/draft-ietf-lamps-pq-composite-kem/
+- **Relevance**: Defines composite ML-KEM + X25519 for X.509 certificates and
+  CMS. More relevant to Nebula's certificate format than to the handshake.
+  We do not use its combiner — we follow the SSH/TLS approach instead.
+
+### NIST SP 800-227
+
+- **Title**: Recommendations for Key-Encapsulation Mechanisms
+- **Link**: https://csrc.nist.gov/news/2025/nist-publishes-sp-800-227
+- **Relevance**: NIST guidance on hybrid key encapsulation.
+
+### FIPS 203 (ML-KEM)
+
+- **Title**: Module-Lattice-Based Key-Encapsulation Mechanism Standard
+- **Link**: https://csrc.nist.gov/pubs/fips/203/final
+- **Relevance**: The NIST standard defining ML-KEM-768.
+
+### OpenSSH hybrid key exchange (deployed precedent)
+
+- **OpenSSH PQ page**: https://www.openssh.org/pq.html
+- **Draft**: https://datatracker.ietf.org/doc/draft-ietf-sshm-mlkem-hybrid-kex/
+  (rev 10, in RFC Editor Queue)
+- **Relevance**: OpenSSH 10.0 uses `mlkem768x25519-sha256` as its default key
+  exchange. X25519 DH and ML-KEM run independently. Validates the hybrid
+  X25519 + ML-KEM approach at scale.
+
+### TLS 1.3 hybrid key exchange (deployed precedent)
+
+- **Draft**: https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/
+  (rev 04, Standards Track, in RFC Editor Queue)
+- **Relevance**: Defines `X25519MLKEM768` for TLS 1.3. X25519 ECDHE and
+  ML-KEM run independently. Another major protocol adopting the same approach.
+
+### WireGuard + Rosenpass (alternative hybrid approach)
+
+- **Rosenpass**: https://rosenpass.eu/
+- **Source**: https://github.com/rosenpass/rosenpass
+- **Relevance**: Achieves hybrid PQ security for WireGuard by running a
+  separate PQ key exchange and injecting the result into WireGuard's
+  pre-shared key slot. Different architecture, same goal.
+
+### SECITC 2024 (related evaluation)
+
+- **Title**: Evaluation of Post-Quantum and Hybrid Noise Protocol Variants
+- **Link**: https://orbilu.uni.lu/bitstream/10993/63642/1/SECITC2024.pdf
+- **Springer**: https://link.springer.com/chapter/10.1007/978-3-031-87760-5_12
+- **Relevance**: Performance evaluation of hybrid Noise patterns (Clatter).
+  Evaluates patterns similar to ours but does not provide formal proofs.
+
+### Signal PQXDH (reviewed, not applicable)
+
+- **Specification**: https://signal.org/docs/specifications/pqxdh/
+- **Formal verification**: https://www.usenix.org/system/files/usenixsecurity24-bhargavan.pdf
+- **Relevance**: Hybrid X25519 + Kyber-1024 for Signal's X3DH. Formally
+  verified but X3DH-specific, not applicable to general Noise patterns.
+
+## Wire sizes
+
+With X25519 + ML-KEM-768:
+
+| Component              | Size (bytes) |
+|------------------------|-------------|
+| DH public key (X25519) | 32          |
+| KEM public key (ML-KEM)| 1,184       |
+| Composite public key   | 1,216       |
+| KEM ciphertext         | 1,088       |
+
+Hybrid IX message sizes (with empty payloads, AESGCM):
+
+| Message | Tokens                          | Approximate size |
+|---------|---------------------------------|-----------------|
+| 1       | e, s                            | 1,216 + 1,216   |
+| 2       | ekem, skem, e, ee, se, s, es    | 1,088 + 1,088 + 1,216 + 1,232 |
+| 3       | skem                            | 1,088           |
+
+Hybrid XX message sizes (with empty payloads, AESGCM):
+
+| Message | Tokens                   | Approximate size |
+|---------|--------------------------|-----------------|
+| 1       | e                        | 1,216           |
+| 2       | ekem, e, ee, s, es       | 1,088 + 1,216 + 1,232 |
+| 3       | skem, s, se              | 1,088 + 1,232   |
+| 4       | skem                     | 1,088           |
+
+The `s` token adds 16 bytes of AEAD overhead when encrypted (1,216 + 16 =
+1,232). In hybrid IX message 1, the `s` token is sent unencrypted (no key
+established yet), so it is 1,216 bytes. DH tokens (`ee`, `es`, `se`) produce
+no wire output — they compute shared secrets from already-exchanged keys.
+
+## Impact on transport messages
+
+Post-quantum changes are limited to the handshake. After `Split()`, both sides
+hold 256-bit symmetric keys and use standard AEAD (AES-GCM or
+ChaCha20-Poly1305). Transport messages are identical in size and performance
+to classical Noise — no KEM material, no larger keys.
+
+| Layer                  | Quantum threat                     | Mitigation                                          |
+|------------------------|------------------------------------|-----------------------------------------------------|
+| Key exchange           | [Shor's algorithm][shors] — broken | X25519 DH (`ee`) + ML-KEM (`ekem`) for forward secrecy |
+| Authentication         | Shor's — broken                    | X25519 DH (`es`/`se`) + ML-KEM (`skem`) for mutual auth |
+| Transport (AEAD)       | [Grover's algorithm][grovers] — halved security | 256-bit keys → 128-bit post-quantum security |
+
+Symmetric cryptography does not require post-quantum replacements.
+[Grover's algorithm][grovers] provides only a quadratic speedup to brute-force
+search, halving the effective security level. With 256-bit keys, this leaves
+128-bit security against quantum adversaries — the same level
+[NIST considers sufficient][fips-203] for post-quantum applications.
+[NIST has not published][nist-sp-800-227] post-quantum replacements for AES or
+ChaCha20, and [OpenSSH][openssh-pq], [TLS 1.3][tls-hybrid], and
+[WireGuard + Rosenpass][rosenpass] all make the same assessment: protect the
+handshake, leave symmetric transport unchanged.
+
+<!-- Link references -->
+[noise-spec]: https://noiseprotocol.org/noise.html
+[pqnoise]: https://eprint.iacr.org/2022/539.pdf
+[pqnoise-facce]: https://dl.acm.org/doi/10.1145/3548606.3560577
+[pqnoise-asymmetry]: https://eprint.iacr.org/2022/539.pdf#section.4.1
+[kem-combiners]: https://eprint.iacr.org/2018/024
+[ietf-composite-kem]: https://datatracker.ietf.org/doc/draft-ietf-lamps-pq-composite-kem/
+[dhkem]: https://www.rfc-editor.org/rfc/rfc9180#section-4.1
+[fips-203]: https://csrc.nist.gov/pubs/fips/203/final
+[ind-cca]: https://en.wikipedia.org/wiki/Ciphertext_indistinguishability#IND-CCA2
+[openssh-pq]: https://www.openssh.org/pq.html
+[openssh-default]: https://quantumcomputingreport.com/openssh-10-0-introduces-default-post-quantum-key-exchange-algorithm/
+[ssh-kex]: https://datatracker.ietf.org/doc/draft-ietf-sshm-mlkem-hybrid-kex/
+[tls-hybrid]: https://datatracker.ietf.org/doc/draft-ietf-tls-ecdhe-mlkem/
+[rosenpass]: https://rosenpass.eu/
+[rosenpass-how]: https://github.com/rosenpass/rosenpass
+[shors]: https://en.wikipedia.org/wiki/Shor%27s_algorithm
+[grovers]: https://en.wikipedia.org/wiki/Grover%27s_algorithm
+[clatter]: https://github.com/jmlepisto/clatter
+[nist-sp-800-227]: https://csrc.nist.gov/news/2025/nist-publishes-sp-800-227

@@ -139,3 +139,29 @@ var HandshakeX = HandshakePattern{
 		{MessagePatternE, MessagePatternDHES, MessagePatternS, MessagePatternDHSS},
 	},
 }
+
+// Hybrid post-quantum handshake patterns. DH tokens (ee/es/se) provide
+// classical security via DH while KEM tokens (ekem/skem) provide
+// post-quantum security. Both operate on composite keys
+// (DH + KEM) carried by the e and s tokens, and both mix shared secrets
+// into the same chaining key. An additional message is required to
+// exchange skem with the other party for full mutual PQ authentication.
+
+var HandshakeHybridIX = HandshakePattern{
+	Name: "IXhybrid",
+	Messages: [][]MessagePattern{
+		{MessagePatternE, MessagePatternS},
+		{MessagePatternEKEM, MessagePatternSKEM, MessagePatternE, MessagePatternDHEE, MessagePatternDHSE, MessagePatternS, MessagePatternDHES},
+		{MessagePatternSKEM},
+	},
+}
+
+var HandshakeHybridXX = HandshakePattern{
+	Name: "XXhybrid",
+	Messages: [][]MessagePattern{
+		{MessagePatternE},
+		{MessagePatternEKEM, MessagePatternE, MessagePatternDHEE, MessagePatternS, MessagePatternDHES},
+		{MessagePatternSKEM, MessagePatternS, MessagePatternDHSE},
+		{MessagePatternSKEM},
+	},
+}
