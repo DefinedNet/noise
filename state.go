@@ -498,6 +498,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	}
 
 	var err error
+	ekemDone := false
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
 		case MessagePatternE:
@@ -506,9 +507,11 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 				return nil, nil, nil, err
 			}
 			s.e = e
-			if s.kem != nil {
+			if s.kem != nil && !ekemDone {
 				// Hybrid mode: generate KEM ephemeral keypair and send
-				// composite public key (DH + KEM).
+				// composite public key (DH + KEM). After an ekem in the same
+				// message the ephemeral KEM exchange is already complete, so
+				// e carries only the DH key.
 				ke, err := s.kem.GenerateKeypair(s.rng)
 				if err != nil {
 					return nil, nil, nil, fmt.Errorf("noise: KEM GenerateKeypair: %w", err)
@@ -608,6 +611,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			out = append(out, ct...)
 			s.ss.MixHash(ct)
 			s.ss.MixKey(ss)
+			ekemDone = true
 		case MessagePatternSKEM:
 			if s.kem == nil {
 				return nil, nil, nil, errors.New("noise: skem token in pattern but no KEMFunc configured")
@@ -671,11 +675,13 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	s.ss.Checkpoint()
 
 	var err error
+	ekemDone := false
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
 		case MessagePatternE:
-			if s.kem != nil {
-				// Hybrid mode: receive composite ephemeral (DH + KEM).
+			if s.kem != nil && !ekemDone {
+				// Hybrid mode: receive composite ephemeral (DH + KEM). After
+				// an ekem in the same message e carries only the DH key.
 				dhLen := s.ss.cs.DHLen()
 				kemLen := s.kem.PublicKeyLen()
 				expected := dhLen + kemLen
@@ -855,6 +861,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			s.ss.MixHash(message[:expected])
 			s.ss.MixKey(ss)
 			message = message[expected:]
+			ekemDone = true
 		case MessagePatternSKEM:
 			if s.kem == nil {
 				return nil, nil, nil, errors.New("noise: skem token in pattern but no KEMFunc configured")

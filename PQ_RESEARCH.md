@@ -18,8 +18,10 @@ This is the same approach used by [OpenSSH][openssh-pq] and
 independently, and the protocol's KDF combines their outputs.
 
 Handshake patterns carry composite keys (X25519 + ML-KEM) in the `e` and `s`
-tokens. Classical DH tokens (`ee`, `es`, `se`) operate on the X25519 portions.
-KEM tokens (`ekem`, `skem`) operate on the ML-KEM portions. Both mix shared
+tokens, except that an `e` written after an `ekem` in the same message carries
+only its X25519 key (see [The responder's `e`](#the-responders-e)). Classical
+DH tokens (`ee`, `es`, `se`) operate on the X25519 portions. KEM tokens
+(`ekem`, `skem`) operate on the ML-KEM portions. Both mix shared
 secrets into the same chaining key. Six independent key agreement operations
 (3 DH + 2-3 KEM) provide defense in depth — an attacker must break all of
 them.
@@ -104,6 +106,28 @@ tokens are ordered before DH tokens within each message, following [PQNoise
 convention][pqnoise-asymmetry]. This ensures KEM-derived keys protect
 subsequent DH operations and encrypted tokens as an additional layer.
 
+### The responder's `e`
+
+A DH exchange needs a public key from both sides, so the responder sends `e`
+for `ee` and `se`. A KEM exchange needs a public key from one side only: the
+responder takes part through `ekem`, whose ciphertext carries its fresh
+randomness. That is why PQNoise patterns have no responder `e` at all. Merging
+a classical pattern with a PQNoise one, as [Clatter][clatter] does, gives the
+responder's `e` a KEM half that no token ever encapsulates to.
+
+So an `e` written after an `ekem` in the same message carries only its X25519
+key. The ephemeral KEM exchange is already complete by then, and a second one
+adds nothing: the `ekem` secret is lost only if the initiator's ephemeral
+private key or the responder's encapsulation randomness is, and a second
+`ekem` in the other direction is lost in exactly the same cases. This saves
+one ML-KEM public key in the responder's first message and one KEM key
+generation on the responder.
+
+[Noise HFS][noise-hfs] (`e1`/`ekem1`) and the hybrid Noise-C patterns of
+[Renckens et al.][secitc] (`eh`/`ekemh`) likewise never send a responder KEM
+ephemeral. For Clatter see [issue #27][clatter-27] and [PR #28][clatter-28],
+whose rule this follows.
+
 ### Hybrid IX (3 messages)
 
 Classical IX is 2 messages. The extra message provides full mutual PQ
@@ -184,8 +208,9 @@ composite KEM. Use PQNoise patterns with this composite KEM.
 ### Option 3: DH + KEM side by side — chosen
 
 Run X25519 DH and ML-KEM as independent operations in the same pattern.
-Both sides send `e` (composite ephemeral keys). DH tokens use the X25519
-portions; KEM tokens use the ML-KEM portions.
+Both sides send `e`; the initiator's carries a composite ephemeral key and the
+responder's only an X25519 key. DH tokens use the X25519 portions; KEM tokens
+use the ML-KEM portions.
 
 - Hybrid: an attacker must break both X25519 and ML-KEM
 - No redundant X25519 keys: DH reuses keys from `e`/`s` tokens, same as
@@ -312,7 +337,7 @@ Hybrid IX message sizes (with empty payloads, AESGCM):
 | Message | Tokens                          | Approximate size |
 |---------|---------------------------------|-----------------|
 | 1       | e, s                            | 1,216 + 1,216   |
-| 2       | ekem, skem, e, ee, se, s, es    | 1,088 + 1,088 + 1,216 + 1,232 |
+| 2       | ekem, skem, e, ee, se, s, es    | 1,088 + 1,088 + 32 + 1,232 |
 | 3       | skem                            | 1,088           |
 
 Hybrid XX message sizes (with empty payloads, AESGCM):
@@ -320,11 +345,12 @@ Hybrid XX message sizes (with empty payloads, AESGCM):
 | Message | Tokens                   | Approximate size |
 |---------|--------------------------|-----------------|
 | 1       | e                        | 1,216           |
-| 2       | ekem, e, ee, s, es       | 1,088 + 1,216 + 1,232 |
+| 2       | ekem, e, ee, s, es       | 1,088 + 32 + 1,232 |
 | 3       | skem, s, se              | 1,088 + 1,232   |
 | 4       | skem                     | 1,088           |
 
-The `s` token adds 16 bytes of AEAD overhead when encrypted (1,216 + 16 =
+The responder's `e` follows its `ekem`, so it is a 32 byte X25519 key. The
+`s` token adds 16 bytes of AEAD overhead when encrypted (1,216 + 16 =
 1,232). In hybrid IX message 1, the `s` token is sent unencrypted (no key
 established yet), so it is 1,216 bytes. DH tokens (`ee`, `es`, `se`) produce
 no wire output — they compute shared secrets from already-exchanged keys.
@@ -371,4 +397,8 @@ handshake, leave symmetric transport unchanged.
 [shors]: https://en.wikipedia.org/wiki/Shor%27s_algorithm
 [grovers]: https://en.wikipedia.org/wiki/Grover%27s_algorithm
 [clatter]: https://github.com/jmlepisto/clatter
+[clatter-27]: https://github.com/jmlepisto/clatter/issues/27
+[clatter-28]: https://github.com/jmlepisto/clatter/pull/28
+[noise-hfs]: https://github.com/noiseprotocol/noise_hfs_spec/blob/master/output/noise_hfs.pdf
+[secitc]: https://orbilu.uni.lu/bitstream/10993/63642/1/SECITC2024.pdf
 [nist-sp-800-227]: https://csrc.nist.gov/news/2025/nist-publishes-sp-800-227

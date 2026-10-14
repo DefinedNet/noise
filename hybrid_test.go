@@ -23,7 +23,10 @@ func newHybridKeypair(t *testing.T, cs CipherSuite, kem KEMFunc) (DHKey, KEMKey)
 	return dh, k
 }
 
-func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite, kem KEMFunc) {
+// testHybridHandshake runs pattern to completion with a payload of
+// "payload <i>" in message i, checks the transport keys and peer static keys,
+// and returns the length of each handshake message.
+func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite, kem KEMFunc) []int {
 	t.Helper()
 
 	dhI, kemI := newHybridKeypair(t, cs, kem)
@@ -56,6 +59,7 @@ func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite,
 	var (
 		cs1i, cs2i, cs1r, cs2r *CipherState
 		msg, out               []byte
+		sizes                  []int
 	)
 
 	for i, mp := range pattern.Messages {
@@ -88,6 +92,7 @@ func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite,
 		if !bytes.Equal(out, payload) {
 			t.Fatalf("Payload %d mismatch: got %q, want %q", i, out, payload)
 		}
+		sizes = append(sizes, len(msg))
 	}
 
 	if cs1i == nil || cs2i == nil || cs1r == nil || cs2r == nil {
@@ -134,16 +139,46 @@ func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite,
 	if !bytes.Equal(hsR.PeerStatic(), expectedI) {
 		t.Fatal("Responder has wrong peer static key")
 	}
+	return sizes
+}
+
+func assertSizes(t *testing.T, got, want []int) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("got %d messages, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("message %d: got %d bytes, want %d", i+1, got[i], want[i])
+		}
+	}
 }
 
 func TestHandshakeHybridIX(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
-	testHybridHandshake(t, HandshakeHybridIX, cs, KEMMLKEM768)
+	sizes := testHybridHandshake(t, HandshakeHybridIX, cs, KEMMLKEM768)
+
+	// The responder's e follows its ekem, so it carries only the DH key.
+	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	assertSizes(t, sizes, []int{
+		(dh + pk) + (dh + pk) + p,                          // e, s (no key yet), payload
+		ct + (ct + tag) + dh + (dh + pk + tag) + (p + tag), // ekem, skem, e, s, payload
+		(ct + tag) + (p + tag),                             // skem, payload
+	})
 }
 
 func TestHandshakeHybridXX(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
-	testHybridHandshake(t, HandshakeHybridXX, cs, KEMMLKEM768)
+	sizes := testHybridHandshake(t, HandshakeHybridXX, cs, KEMMLKEM768)
+
+	// The responder's e follows its ekem, so it carries only the DH key.
+	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	assertSizes(t, sizes, []int{
+		(dh + pk) + p,                            // e, payload
+		ct + dh + (dh + pk + tag) + (p + tag),    // ekem, e, s, payload
+		(ct + tag) + (dh + pk + tag) + (p + tag), // skem, s, payload
+		(ct + tag) + (p + tag),                   // skem, payload
+	})
 }
 
 func TestHandshakeHybridXX_ChaChaPoly(t *testing.T) {
