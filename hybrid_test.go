@@ -8,9 +8,9 @@ import (
 	"testing"
 )
 
-// newHybridKeypair generates a composite DH+KEM keypair for hybrid handshakes.
-// The static DH keypair is generated from the cipher suite, and the static KEM
-// keypair is generated from the KEMFunc. Both are provided to Config separately.
+// newHybridKeypair generates a static DH keypair from the cipher suite and a
+// static KEM keypair from kem, the two halves of a shybrid key. Both are
+// provided to Config separately.
 func newHybridKeypair(t *testing.T, cs CipherSuite, kem KEMFunc) (DHKey, KEMKey) {
 	t.Helper()
 	dh, err := cs.GenerateKeypair(nil)
@@ -24,28 +24,23 @@ func newHybridKeypair(t *testing.T, cs CipherSuite, kem KEMFunc) (DHKey, KEMKey)
 	return dh, k
 }
 
-// testHybridHandshake runs pattern to completion with a payload of
-// "payload <i>" in message i, checks the transport keys and peer static keys,
-// and returns the length of each handshake message.
+// testHybridHandshake runs pattern to completion with fresh hybrid static keys
+// on both sides, checks that each side sees the other's DH and KEM static
+// keys, and returns the length of each handshake message.
 func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite, kem KEMFunc) []int {
 	t.Helper()
 
 	dhI, kemI := newHybridKeypair(t, cs, kem)
 	dhR, kemR := newHybridKeypair(t, cs, kem)
 
-	hsI, err := NewHandshakeState(Config{
+	sizes, hsI, hsR := runHandshake(t, Config{
 		CipherSuite:      cs,
 		Pattern:          pattern,
 		Initiator:        true,
 		StaticKeypair:    dhI,
 		KEMFunc:          kem,
 		StaticKEMKeypair: kemI,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	hsR, err := NewHandshakeState(Config{
+	}, Config{
 		CipherSuite:      cs,
 		Pattern:          pattern,
 		Initiator:        false,
@@ -53,6 +48,31 @@ func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite,
 		KEMFunc:          kem,
 		StaticKEMKeypair: kemR,
 	})
+
+	// PeerStatic returns the DH key followed by the KEM key for a shybrid.
+	expectedR := append(dhR.Public, kemR.Public...)
+	if !bytes.Equal(hsI.PeerStatic(), expectedR) {
+		t.Fatal("Initiator has wrong peer static key")
+	}
+	expectedI := append(dhI.Public, kemI.Public...)
+	if !bytes.Equal(hsR.PeerStatic(), expectedI) {
+		t.Fatal("Responder has wrong peer static key")
+	}
+	return sizes
+}
+
+// runHandshake runs the handshake described by cfgI and cfgR to completion
+// with a payload of "payload <i>" in message i, checks the payloads and the
+// transport keys in both directions, and returns the length of each handshake
+// message and both handshake states.
+func runHandshake(t *testing.T, cfgI, cfgR Config) ([]int, *HandshakeState, *HandshakeState) {
+	t.Helper()
+
+	hsI, err := NewHandshakeState(cfgI)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsR, err := NewHandshakeState(cfgR)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +83,7 @@ func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite,
 		sizes                  []int
 	)
 
-	for i, mp := range pattern.Messages {
+	for i, mp := range cfgI.Pattern.Messages {
 		payload := []byte(fmt.Sprintf("payload %d", i))
 
 		if i%2 == 0 {
@@ -130,17 +150,7 @@ func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite,
 			t.Fatalf("Decrypted message mismatch r->i %d", i)
 		}
 	}
-
-	// Verify peer static keys — PeerStatic returns composite (DH + KEM) in hybrid mode
-	expectedR := append(dhR.Public, kemR.Public...)
-	if !bytes.Equal(hsI.PeerStatic(), expectedR) {
-		t.Fatal("Initiator has wrong peer static key")
-	}
-	expectedI := append(dhI.Public, kemI.Public...)
-	if !bytes.Equal(hsR.PeerStatic(), expectedI) {
-		t.Fatal("Responder has wrong peer static key")
-	}
-	return sizes
+	return sizes, hsI, hsR
 }
 
 func assertSizes(t *testing.T, got, want []int) {
@@ -159,11 +169,11 @@ func TestHandshakeHybridIX(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 	sizes := testHybridHandshake(t, HandshakeHybridIX, cs, KEMMLKEM768)
 
-	// The responder's e follows its ekem, so it carries only the DH key.
+	// The responder's e is plain, so it carries only the DH key.
 	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
 	assertSizes(t, sizes, []int{
-		(dh + pk) + (dh + pk) + p,                          // e, s (no key yet), payload
-		ct + (ct + tag) + dh + (dh + pk + tag) + (p + tag), // ekem, skem, e, s, payload
+		(dh + pk) + (dh + pk) + p,                          // ehybrid, shybrid (no key yet), payload
+		ct + (ct + tag) + dh + (dh + pk + tag) + (p + tag), // ekem, skem, e, shybrid, payload
 		(ct + tag) + (p + tag),                             // skem, payload
 	})
 }
@@ -172,12 +182,12 @@ func TestHandshakeHybridXX(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 	sizes := testHybridHandshake(t, HandshakeHybridXX, cs, KEMMLKEM768)
 
-	// The responder's e follows its ekem, so it carries only the DH key.
+	// The responder's e is plain, so it carries only the DH key.
 	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
 	assertSizes(t, sizes, []int{
-		(dh + pk) + p,                            // e, payload
-		ct + dh + (dh + pk + tag) + (p + tag),    // ekem, e, s, payload
-		(ct + tag) + (dh + pk + tag) + (p + tag), // skem, s, payload
+		(dh + pk) + p,                            // ehybrid, payload
+		ct + dh + (dh + pk + tag) + (p + tag),    // ekem, e, shybrid, payload
+		(ct + tag) + (dh + pk + tag) + (p + tag), // skem, shybrid, payload
 		(ct + tag) + (p + tag),                   // skem, payload
 	})
 }
@@ -345,9 +355,9 @@ func TestHandshakeHybridXX_WrongStaticKey(t *testing.T) {
 }
 
 func TestHandshakeHybridIX_TamperedStaticKey(t *testing.T) {
-	// In hybrid IX, the initiator sends e and s (composite keys) in cleartext
-	// in message 1. Tampering with the static key causes skem shared secret
-	// mismatch and handshake failure.
+	// In hybrid IX, the initiator sends ehybrid and shybrid in cleartext in
+	// message 1. Tampering with the KEM half of its static key causes an skem
+	// shared secret mismatch and handshake failure.
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 
 	dhI, kemI := newHybridKeypair(t, cs, KEMMLKEM768)
@@ -377,14 +387,14 @@ func TestHandshakeHybridIX_TamperedStaticKey(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Message 1: -> e, s (both composite, both cleartext)
+	// Message 1: -> ehybrid, shybrid (both cleartext)
 	msg1, _, _, err := hsI.WriteMessage(nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Tamper with the KEM portion of the static key in message 1.
-	// Layout: e (DHLen + KEMPubLen) || s (DHLen + KEMPubLen) || payload
+	// Layout: ehybrid (DHLen + KEMPubLen) || shybrid (DHLen + KEMPubLen) || payload
 	dhLen := cs.DHLen()
 	kemPubLen := KEMMLKEM768.PublicKeyLen()
 	compositeLen := dhLen + kemPubLen
@@ -394,7 +404,7 @@ func TestHandshakeHybridIX_TamperedStaticKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// s starts at offset compositeLen (after e), KEM portion starts at compositeLen + dhLen
+	// shybrid starts at offset compositeLen (after ehybrid), its KEM part at compositeLen + dhLen
 	copy(msg1[compositeLen+dhLen:compositeLen+dhLen+kemPubLen], attackerKEM.Public)
 
 	// Responder reads tampered message 1 — succeeds (no auth yet)
@@ -403,7 +413,7 @@ func TestHandshakeHybridIX_TamperedStaticKey(t *testing.T) {
 		t.Fatal("ReadMessage 1 should succeed:", err)
 	}
 
-	// Message 2: <- ekem, skem, e, ee, se, s, es
+	// Message 2: <- ekem, skem, e, ee, se, shybrid, es
 	// skem encapsulates to the tampered KEM key — initiator can't decapsulate
 	msg2, _, _, err := hsR.WriteMessage(nil, nil)
 	if err != nil {
@@ -439,7 +449,7 @@ func TestHybridWithoutStaticKEMKeypair(t *testing.T) {
 	dhI, _ := cs.GenerateKeypair(nil)
 
 	// Using a hybrid pattern with KEMFunc but no StaticKEMKeypair should fail
-	// at construction time since the pattern contains skem tokens.
+	// at construction time since the initiator sends shybrid.
 	_, err := NewHandshakeState(Config{
 		CipherSuite:   cs,
 		Pattern:       HandshakeHybridXX,
@@ -459,7 +469,8 @@ func TestKEMFuncWithClassicalPattern(t *testing.T) {
 	dhI, _ := cs.GenerateKeypair(nil)
 	kemI, _ := KEMMLKEM768.GenerateKeypair(nil)
 
-	// Using KEMFunc with a classical pattern (no ekem/skem tokens) should fail.
+	// Using KEMFunc with a classical pattern (no ehybrid/shybrid/ekem/skem
+	// tokens) should fail.
 	_, err := NewHandshakeState(Config{
 		CipherSuite:      cs,
 		Pattern:          HandshakeXX,
@@ -476,16 +487,16 @@ func TestKEMFuncWithClassicalPattern(t *testing.T) {
 func TestHybridEphemeralPreMessageRejected(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 	msgs := [][]MessagePattern{
-		{MessagePatternE},
+		{MessagePatternEHybrid},
 		{MessagePatternEKEM, MessagePatternE, MessagePatternDHEE},
 	}
-	e := []MessagePattern{MessagePatternE}
+	eh := []MessagePattern{MessagePatternEHybrid}
 	for _, tc := range []struct {
 		name      string
 		init, rsp []MessagePattern
 	}{
-		{"initiator", e, nil},
-		{"responder", nil, e},
+		{"initiator", eh, nil},
+		{"responder", nil, eh},
 	} {
 		for _, initiator := range []bool{true, false} {
 			_, err := NewHandshakeState(Config{
@@ -495,21 +506,267 @@ func TestHybridEphemeralPreMessageRejected(t *testing.T) {
 				Initiator: initiator,
 				KEMFunc:   KEMMLKEM768,
 			})
-			if err == nil || !strings.Contains(err.Error(), "e pre-messages are not supported") {
-				t.Errorf("%s pre-message e, initiator=%v: got %v, want e pre-message error", tc.name, initiator, err)
+			if err == nil || !strings.Contains(err.Error(), "ehybrid pre-messages are not supported") {
+				t.Errorf("%s pre-message ehybrid, initiator=%v: got %v, want ehybrid pre-message error", tc.name, initiator, err)
 			}
 		}
 	}
 
-	// The same pattern without the pre-message is accepted.
-	if _, err := NewHandshakeState(Config{
+	// The same pattern without the pre-message, or with a plain e
+	// pre-message, which carries only a DH key, is accepted.
+	for _, rsp := range [][]MessagePattern{nil, {MessagePatternE}} {
+		if _, err := NewHandshakeState(Config{
+			CipherSuite: cs,
+			Pattern:     HandshakePattern{Name: "hybridpre", Messages: msgs, ResponderPreMessages: rsp},
+			Initiator:   true,
+			KEMFunc:     KEMMLKEM768,
+		}); err != nil {
+			t.Errorf("responder pre-messages %v: %v", rsp, err)
+		}
+	}
+}
+
+// hybridNKTest is an NK-style hybrid pattern: the responder's hybrid static
+// key is known in advance, and the initiator has no static key at all.
+var hybridNKTest = HandshakePattern{
+	Name:                 "NKhybridtest",
+	ResponderPreMessages: []MessagePattern{MessagePatternSHybrid},
+	Messages: [][]MessagePattern{
+		{MessagePatternEHybrid, MessagePatternDHES, MessagePatternSKEM},
+		{MessagePatternEKEM, MessagePatternE, MessagePatternDHEE},
+	},
+}
+
+func TestHybridPatternValidation(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
+	dh, kem := newHybridKeypair(t, cs, KEMMLKEM768)
+	const (
+		E    = MessagePatternE
+		S    = MessagePatternS
+		EH   = MessagePatternEHybrid
+		SH   = MessagePatternSHybrid
+		EKEM = MessagePatternEKEM
+		SKEM = MessagePatternSKEM
+		ee   = MessagePatternDHEE
+		es   = MessagePatternDHES
+		se   = MessagePatternDHSE
+	)
+	both, initiatorOnly, responderOnly := []bool{true, false}, []bool{true}, []bool{false}
+	for _, tc := range []struct {
+		name       string
+		pattern    HandshakePattern
+		initiators []bool        // sides to construct
+		mod        func(*Config) // removes a field from a fully keyed config
+		wantErr    string
+	}{
+		{
+			name:       "ekem without peer ehybrid",
+			pattern:    HandshakePattern{Messages: [][]MessagePattern{{E}, {EKEM, E, ee}}},
+			initiators: both,
+			wantErr:    "ekem in message 2 has no earlier ehybrid from the peer",
+		},
+		{
+			name:       "ekem in first message",
+			pattern:    HandshakePattern{Messages: [][]MessagePattern{{EH, EKEM}, {E, ee}}},
+			initiators: both,
+			wantErr:    "ekem in message 1 has no earlier ehybrid from the peer",
+		},
+		{
+			name:       "ekem to own ehybrid",
+			pattern:    HandshakePattern{Messages: [][]MessagePattern{{EH}, {E, ee}, {EKEM}}},
+			initiators: both,
+			wantErr:    "ekem in message 3 has no earlier ehybrid from the peer",
+		},
+		{
+			name:       "ekem before peer ehybrid",
+			pattern:    HandshakePattern{Messages: [][]MessagePattern{{E}, {EKEM, E, ee}, {EH}}},
+			initiators: both,
+			wantErr:    "ekem in message 2 has no earlier ehybrid from the peer",
+		},
+		{
+			name:       "skem to plain s",
+			pattern:    HandshakePattern{Messages: [][]MessagePattern{{EH, S}, {EKEM, SKEM, E, ee, se}}},
+			initiators: both,
+			wantErr:    "skem in message 2 has no earlier shybrid from the peer",
+		},
+		{
+			name:       "skem to own shybrid",
+			pattern:    HandshakePattern{Messages: [][]MessagePattern{{EH, SH}, {EKEM, E, ee}, {SKEM}}},
+			initiators: both,
+			wantErr:    "skem in message 3 has no earlier shybrid from the peer",
+		},
+		{
+			name: "skem to plain s pre-message",
+			pattern: HandshakePattern{ResponderPreMessages: []MessagePattern{S},
+				Messages: [][]MessagePattern{{EH, es, SKEM}, {EKEM, E, ee}}},
+			initiators: both,
+			wantErr:    "skem in message 1 has no earlier shybrid from the peer",
+		},
+		{
+			name: "skem to own shybrid pre-message",
+			pattern: HandshakePattern{InitiatorPreMessages: []MessagePattern{SH},
+				Messages: [][]MessagePattern{{EH, SKEM}, {EKEM, E, ee}}},
+			initiators: both,
+			wantErr:    "skem in message 1 has no earlier shybrid from the peer",
+		},
+		{
+			name:       "shybrid sender without StaticKEMKeypair",
+			pattern:    HandshakeHybridXX,
+			initiators: both,
+			mod:        func(c *Config) { c.StaticKEMKeypair = KEMKey{} },
+			wantErr:    "no StaticKEMKeypair configured",
+		},
+		{
+			name:       "shybrid pre-message owner without StaticKEMKeypair",
+			pattern:    hybridNKTest,
+			initiators: responderOnly,
+			mod:        func(c *Config) { c.StaticKEMKeypair = KEMKey{} },
+			wantErr:    "no StaticKEMKeypair configured",
+		},
+		{
+			name:       "shybrid pre-message receiver without PeerStaticKEM",
+			pattern:    hybridNKTest,
+			initiators: initiatorOnly,
+			mod:        func(c *Config) { c.PeerStaticKEM = nil },
+			wantErr:    "no PeerStaticKEM configured",
+		},
+		{
+			name: "shybrid pre-message without KEMFunc",
+			pattern: HandshakePattern{ResponderPreMessages: []MessagePattern{SH},
+				Messages: [][]MessagePattern{{E, es}, {E, ee}}},
+			initiators: both,
+			mod:        func(c *Config) { c.KEMFunc = nil },
+			wantErr:    "no KEMFunc configured",
+		},
+	} {
+		for _, initiator := range tc.initiators {
+			c := Config{
+				CipherSuite:      cs,
+				Pattern:          tc.pattern,
+				Initiator:        initiator,
+				StaticKeypair:    dh,
+				PeerStatic:       dh.Public,
+				KEMFunc:          KEMMLKEM768,
+				StaticKEMKeypair: kem,
+				PeerStaticKEM:    kem.Public,
+			}
+			c.Pattern.Name = "validationtest"
+			if tc.mod != nil {
+				tc.mod(&c)
+			}
+			_, err := NewHandshakeState(c)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s, initiator=%v: got %v, want %q", tc.name, initiator, err, tc.wantErr)
+			}
+		}
+	}
+}
+
+func TestHandshakeHybridNKStyle(t *testing.T) {
+	// The responder's hybrid static key is a shybrid pre-message. The
+	// initiator authenticates it with skem and needs no static keys of its
+	// own, DH or KEM.
+	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
+	dhR, kemR := newHybridKeypair(t, cs, KEMMLKEM768)
+	sizes, hsI, hsR := runHandshake(t, Config{
+		CipherSuite:   cs,
+		Pattern:       hybridNKTest,
+		Initiator:     true,
+		KEMFunc:       KEMMLKEM768,
+		PeerStatic:    dhR.Public,
+		PeerStaticKEM: kemR.Public,
+	}, Config{
+		CipherSuite:      cs,
+		Pattern:          hybridNKTest,
+		Initiator:        false,
+		StaticKeypair:    dhR,
+		KEMFunc:          KEMMLKEM768,
+		StaticKEMKeypair: kemR,
+	})
+
+	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	assertSizes(t, sizes, []int{
+		(dh + pk) + (ct + tag) + (p + tag), // ehybrid, skem (es set a key), payload
+		ct + dh + (p + tag),                // ekem, e, payload
+	})
+	if !bytes.Equal(hsI.PeerStatic(), append(dhR.Public, kemR.Public...)) {
+		t.Error("Initiator has wrong peer static key")
+	}
+	if len(hsR.PeerStatic()) != 0 {
+		t.Error("Responder should have no peer static key")
+	}
+}
+
+func TestHandshakeHybridXXEphemeralOnly(t *testing.T) {
+	// PQ forward secrecy only: the ephemerals are hybrid, the static keys are
+	// plain s, so neither side needs a StaticKEMKeypair.
+	pattern := HandshakePattern{
+		Name: "XXhybridephtest",
+		Messages: [][]MessagePattern{
+			{MessagePatternEHybrid},
+			{MessagePatternEKEM, MessagePatternE, MessagePatternDHEE, MessagePatternS, MessagePatternDHES},
+			{MessagePatternS, MessagePatternDHSE},
+		},
+	}
+	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
+	dhI, _ := cs.GenerateKeypair(nil)
+	dhR, _ := cs.GenerateKeypair(nil)
+	sizes, hsI, hsR := runHandshake(t, Config{
+		CipherSuite:   cs,
+		Pattern:       pattern,
+		Initiator:     true,
+		StaticKeypair: dhI,
+		KEMFunc:       KEMMLKEM768,
+	}, Config{
+		CipherSuite:   cs,
+		Pattern:       pattern,
+		Initiator:     false,
+		StaticKeypair: dhR,
+		KEMFunc:       KEMMLKEM768,
+	})
+
+	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	assertSizes(t, sizes, []int{
+		(dh + pk) + p,                    // ehybrid, payload
+		ct + dh + (dh + tag) + (p + tag), // ekem, e, s, payload
+		(dh + tag) + (p + tag),           // s, payload
+	})
+	if !bytes.Equal(hsI.PeerStatic(), dhR.Public) {
+		t.Error("Initiator has wrong peer static key")
+	}
+	if !bytes.Equal(hsR.PeerStatic(), dhI.Public) {
+		t.Error("Responder has wrong peer static key")
+	}
+}
+
+func TestHandshakeHybridUnusedKEMKey(t *testing.T) {
+	// The responder's ehybrid KEM key is never encapsulated to. That is
+	// wasteful but allowed.
+	pattern := HandshakePattern{
+		Name: "NNhybridunusedtest",
+		Messages: [][]MessagePattern{
+			{MessagePatternEHybrid},
+			{MessagePatternEHybrid, MessagePatternEKEM, MessagePatternDHEE},
+		},
+	}
+	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
+	sizes, _, _ := runHandshake(t, Config{
 		CipherSuite: cs,
-		Pattern:     HandshakePattern{Name: "hybridpre", Messages: msgs},
+		Pattern:     pattern,
 		Initiator:   true,
 		KEMFunc:     KEMMLKEM768,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	}, Config{
+		CipherSuite: cs,
+		Pattern:     pattern,
+		Initiator:   false,
+		KEMFunc:     KEMMLKEM768,
+	})
+
+	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	assertSizes(t, sizes, []int{
+		(dh + pk) + p,              // ehybrid, payload
+		(dh + pk) + ct + (p + tag), // ehybrid, ekem, payload
+	})
 }
 
 func TestMLKEM768Roundtrip(t *testing.T) {

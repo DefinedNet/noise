@@ -17,14 +17,15 @@ This is the same approach used by [OpenSSH][openssh-pq] and
 [TLS 1.3][tls-hybrid]: classical DH and post-quantum KEM operate
 independently, and the protocol's KDF combines their outputs.
 
-Handshake patterns carry composite keys (X25519 + ML-KEM) in the `e` and `s`
-tokens, except that an `e` written after an `ekem` in the same message carries
-only its X25519 key (see [The responder's `e`](#the-responders-e)). Classical
-DH tokens (`ee`, `es`, `se`) operate on the X25519 portions. KEM tokens
-(`ekem`, `skem`) operate on the ML-KEM portions. Both mix shared
-secrets into the same chaining key. Six independent key agreement operations
-(3 DH + 2-3 KEM) provide defense in depth — an attacker must break all of
-them.
+Handshake patterns say explicitly which keys have an ML-KEM part. Two tokens
+join Noise's `e` and `s`: `ehybrid` sends an ephemeral X25519 key and an
+ephemeral ML-KEM key, `shybrid` a static X25519 key and a static ML-KEM key.
+Plain `e` and `s` stay X25519-only (see [Handshake patterns](#handshake-patterns)).
+Classical DH tokens (`ee`, `es`, `se`) operate on the X25519 keys. KEM tokens
+(`ekem`, `skem`) encapsulate to the ML-KEM keys from the peer's `ehybrid` and
+`shybrid`. Both mix shared secrets into the same chaining key. Six independent
+key agreement operations (3 DH + 3 KEM) provide defense in depth — an attacker
+must break all of them.
 
 ### Security argument
 
@@ -101,8 +102,28 @@ combiner.
 
 ## Handshake patterns
 
-Composite keys (X25519 + ML-KEM) are carried by `e` and `s` tokens. KEM
-tokens are ordered before DH tokens within each message, following [PQNoise
+Hybrid patterns use two tokens in addition to Noise's and PQNoise's. With
+X25519 and ML-KEM-768:
+
+- **`ehybrid`** is a fresh ephemeral key, `{x25519 [32 B], mlkem [1,184 B]}`,
+  sent in cleartext (1,216 B). Each part is `MixHash`ed separately and, in PSK
+  handshakes, `MixKey`ed, as Noise does for the key in `e`. DH tokens use the
+  X25519 part; the peer's `ekem` encapsulates to the ML-KEM part.
+- **`shybrid`** is a static key, `{x25519 [32 B], mlkem [1,184 B]}`, sent as
+  one `EncryptAndHash` block: 1,216 B in cleartext before a key is set,
+  1,232 B (one 16 B tag) after. DH tokens use the X25519 part; the peer's
+  `skem` encapsulates to the ML-KEM part. As a pre-message, it hashes the
+  X25519 key, then the ML-KEM key.
+
+Plain `e` and `s` carry only an X25519 key (32 B, or 48 B for an encrypted
+`s`), in hybrid handshakes as in classical ones. Every `ekem` must follow an
+`ehybrid` from the peer, and every `skem` a `shybrid` from the peer, in an
+earlier message or as a pre-message. `NewHandshakeState` rejects patterns that
+break this, as well as `ehybrid` pre-messages, for which `Config` has no
+field. An `ehybrid` or `shybrid` whose ML-KEM key no token uses is allowed,
+only wasteful.
+
+KEM tokens are ordered before DH tokens within each message, following [PQNoise
 convention][pqnoise-asymmetry]. This ensures KEM-derived keys protect
 subsequent DH operations and encrypted tokens as an additional layer.
 
@@ -115,18 +136,23 @@ randomness. That is why PQNoise patterns have no responder `e` at all. Merging
 a classical pattern with a PQNoise one, as [Clatter][clatter] does, gives the
 responder's `e` a KEM half that no token ever encapsulates to.
 
-So an `e` written after an `ekem` in the same message carries only its X25519
-key. The ephemeral KEM exchange is already complete by then, and a second one
-adds nothing: the `ekem` secret is lost only if the initiator's ephemeral
-private key or the responder's encapsulation randomness is, and a second
-`ekem` in the other direction is lost in exactly the same cases. This saves
-one ML-KEM public key in the responder's first message and one KEM key
-generation on the responder.
+So only the initiator sends `ehybrid`; the responder sends a plain `e`, a
+32 B X25519 key. Its `ekem` has already completed the ephemeral KEM exchange,
+and a second one would add nothing: the `ekem` secret is lost only if the
+initiator's ephemeral private key or the responder's encapsulation randomness
+is, and a second `ekem` in the other direction is lost in exactly the same
+cases. A responder `ehybrid` would cost one ML-KEM public key (1,184 B) in the
+responder's first message and one KEM key generation on the responder, for
+nothing.
 
 [Noise HFS][noise-hfs] (`e1`/`ekem1`) and the hybrid Noise-C patterns of
 [Renckens et al.][secitc] (`eh`/`ekemh`) likewise never send a responder KEM
-ephemeral. For Clatter see [issue #27][clatter-27] and [PR #28][clatter-28],
-whose rule this follows.
+ephemeral. [Clatter][clatter] keeps composite `e` and `s` tokens and decides
+which `e` carries an ML-KEM key with an order rule: since [PR #28][clatter-28]
+(see [issue #27][clatter-27]), an `e` written after an `ekem` in the same
+message carries only its DH key. We spell the choice out in the pattern
+instead, with `ehybrid` and `shybrid`, so a pattern shows exactly what is on
+the wire and `e` and `s` mean what they mean in classical Noise.
 
 ### Hybrid IX (3 messages)
 
@@ -134,8 +160,8 @@ Classical IX is 2 messages. The extra message provides full mutual PQ
 authentication via `skem` in both directions. The initiator sends both
 ephemeral and static keys in message 1 (no identity hiding).
 
-    -> e, s
-    <- ekem, skem, e, ee, se, s, es
+    -> ehybrid, shybrid
+    <- ekem, skem, e, ee, se, shybrid, es
     -> skem
 
 Security properties:
@@ -152,9 +178,9 @@ Classical XX is 3 messages. The extra message provides full mutual PQ
 authentication. The initiator's static key is not sent until message 3,
 providing initiator identity hiding.
 
-    -> e
-    <- ekem, e, ee, s, es
-    -> skem, s, se
+    -> ehybrid
+    <- ekem, e, ee, shybrid, es
+    -> skem, shybrid, se
     <- skem
 
 Security properties:
@@ -167,10 +193,12 @@ Security properties:
 
 ### Why not 3-message hybrid XX?
 
-A 3-message hybrid XX is possible by dropping the final `skem`:
+A 3-message hybrid XX is possible by dropping the final `skem`, after which
+nothing encapsulates to the initiator's ML-KEM key and its static key can be a
+plain `s`:
 
-    -> e
-    <- ekem, e, ee, s, es
+    -> ehybrid
+    <- ekem, e, ee, shybrid, es
     -> skem, s, se
 
 This provides PQ authentication of the responder but NOT the initiator. The
@@ -208,13 +236,14 @@ composite KEM. Use PQNoise patterns with this composite KEM.
 ### Option 3: DH + KEM side by side — chosen
 
 Run X25519 DH and ML-KEM as independent operations in the same pattern.
-Both sides send `e`; the initiator's carries a composite ephemeral key and the
-responder's only an X25519 key. DH tokens use the X25519 portions; KEM tokens
-use the ML-KEM portions.
+Both sides send an ephemeral key: the initiator's `ehybrid` carries an X25519
+and an ML-KEM key, the responder's plain `e` only an X25519 key. Static keys
+are `shybrid`, X25519 and ML-KEM. DH tokens use the X25519 keys; KEM tokens
+use the ML-KEM keys.
 
 - Hybrid: an attacker must break both X25519 and ML-KEM
-- No redundant X25519 keys: DH reuses keys from `e`/`s` tokens, same as
-  classical Noise
+- No redundant X25519 keys: DH reuses the X25519 keys sent in `ehybrid`, `e`
+  and `shybrid`, same as classical Noise
 - More shared secrets mixed into the chaining key (6 vs 3 in option 2)
 - Matches [OpenSSH][openssh-pq] and [TLS 1.3][tls-hybrid] approach: DH and
   KEM run independently, protocol KDF combines
@@ -329,30 +358,30 @@ With X25519 + ML-KEM-768:
 |------------------------|-------------|
 | DH public key (X25519) | 32          |
 | KEM public key (ML-KEM)| 1,184       |
-| Composite public key   | 1,216       |
+| Hybrid public key (`ehybrid`/`shybrid`) | 1,216 |
 | KEM ciphertext         | 1,088       |
 
 Hybrid IX message sizes (with empty payloads, AESGCM):
 
 | Message | Tokens                          | Approximate size |
 |---------|---------------------------------|-----------------|
-| 1       | e, s                            | 1,216 + 1,216   |
-| 2       | ekem, skem, e, ee, se, s, es    | 1,088 + 1,088 + 32 + 1,232 |
+| 1       | ehybrid, shybrid                | 1,216 + 1,216   |
+| 2       | ekem, skem, e, ee, se, shybrid, es | 1,088 + 1,088 + 32 + 1,232 |
 | 3       | skem                            | 1,088           |
 
 Hybrid XX message sizes (with empty payloads, AESGCM):
 
 | Message | Tokens                   | Approximate size |
 |---------|--------------------------|-----------------|
-| 1       | e                        | 1,216           |
-| 2       | ekem, e, ee, s, es       | 1,088 + 32 + 1,232 |
-| 3       | skem, s, se              | 1,088 + 1,232   |
+| 1       | ehybrid                  | 1,216           |
+| 2       | ekem, e, ee, shybrid, es | 1,088 + 32 + 1,232 |
+| 3       | skem, shybrid, se        | 1,088 + 1,232   |
 | 4       | skem                     | 1,088           |
 
-The responder's `e` follows its `ekem`, so it is a 32 byte X25519 key. The
-`s` token adds 16 bytes of AEAD overhead when encrypted (1,216 + 16 =
-1,232). In hybrid IX message 1, the `s` token is sent unencrypted (no key
-established yet), so it is 1,216 bytes. DH tokens (`ee`, `es`, `se`) produce
+The responder's `e` is plain, a 32 byte X25519 key. The `shybrid` token adds
+16 bytes of AEAD overhead when encrypted (1,216 + 16 = 1,232). In hybrid IX
+message 1, `shybrid` is sent unencrypted (no key established yet), so it is
+1,216 bytes. DH tokens (`ee`, `es`, `se`) produce
 no wire output — they compute shared secrets from already-exchanged keys.
 
 ## Impact on transport messages

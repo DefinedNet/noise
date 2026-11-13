@@ -192,19 +192,19 @@ func probeTranscriptErrors(t *testing.T, h hash.Hash, c transcriptCase) {
 // Hybrid patterns with static pre-messages, used only by TestTranscriptDigest.
 var hybridIKTest = HandshakePattern{
 	Name:                 "IKhybridtest",
-	ResponderPreMessages: []MessagePattern{MessagePatternS},
+	ResponderPreMessages: []MessagePattern{MessagePatternSHybrid},
 	Messages: [][]MessagePattern{
-		{MessagePatternE, MessagePatternDHES, MessagePatternSKEM, MessagePatternS, MessagePatternDHSS},
+		{MessagePatternEHybrid, MessagePatternDHES, MessagePatternSKEM, MessagePatternSHybrid, MessagePatternDHSS},
 		{MessagePatternEKEM, MessagePatternE, MessagePatternDHEE, MessagePatternDHSE, MessagePatternSKEM},
 	},
 }
 
 var hybridKKTest = HandshakePattern{
 	Name:                 "KKhybridtest",
-	InitiatorPreMessages: []MessagePattern{MessagePatternS},
-	ResponderPreMessages: []MessagePattern{MessagePatternS},
+	InitiatorPreMessages: []MessagePattern{MessagePatternSHybrid},
+	ResponderPreMessages: []MessagePattern{MessagePatternSHybrid},
 	Messages: [][]MessagePattern{
-		{MessagePatternE, MessagePatternDHES, MessagePatternDHSS, MessagePatternSKEM},
+		{MessagePatternEHybrid, MessagePatternDHES, MessagePatternDHSS, MessagePatternSKEM},
 		{MessagePatternEKEM, MessagePatternE, MessagePatternDHEE, MessagePatternDHSE, MessagePatternSKEM},
 	},
 }
@@ -251,18 +251,22 @@ func replayTranscript(t *testing.T, h hash.Hash, c transcriptCase, stop int, pro
 		cfgR.PresharedKey, cfgR.PresharedKeyPlacement = psk, c.placement
 	}
 	for _, m := range p.InitiatorPreMessages {
-		if m == MessagePatternS {
+		switch m {
+		case MessagePatternS:
+			cfgR.PeerStatic = sI.Public
+		case MessagePatternSHybrid:
 			cfgR.PeerStatic, cfgR.PeerStaticKEM = sI.Public, kI.Public
-		}
-		if m == MessagePatternE {
+		case MessagePatternE:
 			t.Fatal("initiator e pre-message not supported by this test")
 		}
 	}
 	for _, m := range p.ResponderPreMessages {
-		if m == MessagePatternS {
+		switch m {
+		case MessagePatternS:
+			cfgI.PeerStatic = sR.Public
+		case MessagePatternSHybrid:
 			cfgI.PeerStatic, cfgI.PeerStaticKEM = sR.Public, kR.Public
-		}
-		if m == MessagePatternE {
+		case MessagePatternE:
 			eR, err := cs.GenerateKeypair(rng)
 			if err != nil {
 				t.Fatal(err)
