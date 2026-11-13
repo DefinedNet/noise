@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -469,6 +470,45 @@ func TestKEMFuncWithClassicalPattern(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("Expected error when using KEMFunc with classical pattern")
+	}
+}
+
+func TestHybridEphemeralPreMessageRejected(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
+	msgs := [][]MessagePattern{
+		{MessagePatternE},
+		{MessagePatternEKEM, MessagePatternE, MessagePatternDHEE},
+	}
+	e := []MessagePattern{MessagePatternE}
+	for _, tc := range []struct {
+		name      string
+		init, rsp []MessagePattern
+	}{
+		{"initiator", e, nil},
+		{"responder", nil, e},
+	} {
+		for _, initiator := range []bool{true, false} {
+			_, err := NewHandshakeState(Config{
+				CipherSuite: cs,
+				Pattern: HandshakePattern{Name: "hybridpre", Messages: msgs,
+					InitiatorPreMessages: tc.init, ResponderPreMessages: tc.rsp},
+				Initiator: initiator,
+				KEMFunc:   KEMMLKEM768,
+			})
+			if err == nil || !strings.Contains(err.Error(), "e pre-messages are not supported") {
+				t.Errorf("%s pre-message e, initiator=%v: got %v, want e pre-message error", tc.name, initiator, err)
+			}
+		}
+	}
+
+	// The same pattern without the pre-message is accepted.
+	if _, err := NewHandshakeState(Config{
+		CipherSuite: cs,
+		Pattern:     HandshakePattern{Name: "hybridpre", Messages: msgs},
+		Initiator:   true,
+		KEMFunc:     KEMMLKEM768,
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

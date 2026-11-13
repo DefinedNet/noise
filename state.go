@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 )
 
 // A CipherState provides symmetric encryption and decryption after a successful
@@ -274,6 +275,7 @@ type HandshakeState struct {
 	psk             []byte // preshared key, maybe zero length
 	willPsk         bool   // indicates if preshared key will be used (even if not yet set)
 	messagePatterns [][]MessagePattern
+	eKEM            []bool // eKEM[i]: the e in message i carries a KEM public key
 	shouldWrite     bool
 	initiator       bool
 	msgIdx          int
@@ -394,6 +396,12 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 	if hasSKEM && len(c.StaticKEMKeypair.Public) == 0 {
 		return nil, errors.New("noise: pattern contains skem tokens but no StaticKEMKeypair configured")
 	}
+	// Config has no way to supply an ephemeral KEM key, so a hybrid e
+	// pre-message could not carry one.
+	if c.KEMFunc != nil && (slices.Contains(c.Pattern.InitiatorPreMessages, MessagePatternE) ||
+		slices.Contains(c.Pattern.ResponderPreMessages, MessagePatternE)) {
+		return nil, errors.New("noise: e pre-messages are not supported in hybrid handshakes")
+	}
 	if len(c.PeerEphemeral) > 0 {
 		hs.re = make([]byte, len(c.PeerEphemeral))
 		copy(hs.re, c.PeerEphemeral)
@@ -420,6 +428,34 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		}
 	}
 
+	// An e carries a KEM public key only if the peer later sends an ekem
+	// that encapsulates to it. Every ekem must have such an e to target.
+	hs.eKEM = make([]bool, len(hs.messagePatterns))
+	hasTok := func(i int, t MessagePattern) bool {
+		for _, tok := range hs.messagePatterns[i] {
+			if tok == t {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range hs.messagePatterns {
+		for j := i + 1; j < len(hs.messagePatterns); j += 2 {
+			if hasTok(i, MessagePatternE) && hasTok(j, MessagePatternEKEM) {
+				hs.eKEM[i] = true
+			}
+		}
+		if hasTok(i, MessagePatternEKEM) {
+			ok := false
+			for k := i - 1; k >= 0; k -= 2 {
+				ok = ok || hasTok(k, MessagePatternE)
+			}
+			if !ok {
+				return nil, fmt.Errorf("noise: ekem in message %d has no earlier peer e to encapsulate to", i+1)
+			}
+		}
+	}
+
 	// For hybrid handshakes, the protocol name includes both DH and KEM names.
 	csName := string(hs.ss.cs.Name())
 	if c.KEMFunc != nil {
@@ -428,55 +464,48 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 
 	hs.ss.InitializeSymmetric([]byte("Noise_" + c.Pattern.Name + pskModifier + "_" + csName))
 	hs.ss.MixHash(c.Prologue)
+	// A static pre-message hashes the DH key and, in hybrid mode, the KEM key.
+	// MixHash(nil) is not a no-op, so classical mode must skip the KEM part.
+	mixStatic := func(dh, kem []byte) {
+		hs.ss.MixHash(dh)
+		if c.KEMFunc != nil {
+			hs.ss.MixHash(kem)
+		}
+	}
 	for _, m := range c.Pattern.InitiatorPreMessages {
 		switch {
 		case c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.s.Public)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.ks.Public)
-			}
+			mixStatic(hs.s.Public, hs.ks.Public)
 		case c.Initiator && m == MessagePatternE:
 			hs.ss.MixHash(hs.e.Public)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.ke.Public)
-			}
 		case !c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.rs)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.rks)
-			}
+			mixStatic(hs.rs, hs.rks)
 		case !c.Initiator && m == MessagePatternE:
 			hs.ss.MixHash(hs.re)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.rke)
-			}
 		}
 	}
 	for _, m := range c.Pattern.ResponderPreMessages {
 		switch {
 		case !c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.s.Public)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.ks.Public)
-			}
+			mixStatic(hs.s.Public, hs.ks.Public)
 		case !c.Initiator && m == MessagePatternE:
 			hs.ss.MixHash(hs.e.Public)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.ke.Public)
-			}
 		case c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.rs)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.rks)
-			}
+			mixStatic(hs.rs, hs.rks)
 		case c.Initiator && m == MessagePatternE:
 			hs.ss.MixHash(hs.re)
-			if c.KEMFunc != nil {
-				hs.ss.MixHash(hs.rke)
-			}
 		}
 	}
 	return hs, nil
+}
+
+// mixEphemeral mixes one part (DH or KEM) of an e token's public key into the
+// handshake hash and, when a PSK will be used, into the chaining key.
+func (s *HandshakeState) mixEphemeral(pub []byte) {
+	s.ss.MixHash(pub)
+	if s.willPsk {
+		s.ss.MixKey(pub)
+	}
 }
 
 // WriteMessage appends a handshake message to out. The message will include the
@@ -498,7 +527,6 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	}
 
 	var err error
-	ekemDone := false
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
 		case MessagePatternE:
@@ -507,52 +535,36 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 				return nil, nil, nil, err
 			}
 			s.e = e
-			if s.kem != nil && !ekemDone {
-				// Hybrid mode: generate KEM ephemeral keypair and send
-				// composite public key (DH + KEM). After an ekem in the same
-				// message the ephemeral KEM exchange is already complete, so
-				// e carries only the DH key.
+			out = append(out, s.e.Public...)
+			s.mixEphemeral(s.e.Public)
+			if s.eKEM[s.msgIdx] {
+				// Hybrid mode: also send an ephemeral KEM public key for the
+				// peer's later ekem to encapsulate to.
 				ke, err := s.kem.GenerateKeypair(s.rng)
 				if err != nil {
 					return nil, nil, nil, fmt.Errorf("noise: KEM GenerateKeypair: %w", err)
 				}
 				s.ke = ke
-				out = append(out, s.e.Public...)
 				out = append(out, s.ke.Public...)
-				s.ss.MixHash(s.e.Public)
-				s.ss.MixHash(s.ke.Public)
-				if s.willPsk {
-					s.ss.MixKey(s.e.Public)
-					s.ss.MixKey(s.ke.Public)
-				}
-			} else {
-				out = append(out, s.e.Public...)
-				s.ss.MixHash(s.e.Public)
-				if s.willPsk {
-					s.ss.MixKey(s.e.Public)
-				}
+				s.mixEphemeral(s.ke.Public)
 			}
 		case MessagePatternS:
+			if len(s.s.Public) == 0 {
+				return nil, nil, nil, errors.New("noise: invalid state, s.Public is nil")
+			}
+			// s is a single EncryptAndHash over DH || KEM; the KEM part is
+			// empty in classical mode.
+			var ks []byte
 			if s.kem != nil {
-				// Hybrid mode: send composite static public key (DH + KEM).
-				if len(s.s.Public) == 0 || len(s.ks.Public) == 0 {
+				if ks = s.ks.Public; len(ks) == 0 {
 					return nil, nil, nil, errors.New("noise: invalid state, static public key is nil")
 				}
-				composite := make([]byte, 0, len(s.s.Public)+len(s.ks.Public))
-				composite = append(composite, s.s.Public...)
-				composite = append(composite, s.ks.Public...)
-				out, err = s.ss.EncryptAndHash(out, composite)
-				if err != nil {
-					return nil, nil, nil, err
-				}
-			} else {
-				if len(s.s.Public) == 0 {
-					return nil, nil, nil, errors.New("noise: invalid state, s.Public is nil")
-				}
-				out, err = s.ss.EncryptAndHash(out, s.s.Public)
-				if err != nil {
-					return nil, nil, nil, err
-				}
+			}
+			// The capped slice makes append copy rather than write into
+			// s.s.Public's spare capacity.
+			out, err = s.ss.EncryptAndHash(out, append(s.s.Public[:len(s.s.Public):len(s.s.Public)], ks...))
+			if err != nil {
+				return nil, nil, nil, err
 			}
 		case MessagePatternDHEE:
 			dh, err := s.ss.cs.DH(s.e.Private, s.re)
@@ -600,9 +612,6 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			}
 			s.ss.MixKeyAndHash(s.psk)
 		case MessagePatternEKEM:
-			if s.kem == nil {
-				return nil, nil, nil, errors.New("noise: ekem token in pattern but no KEMFunc configured")
-			}
 			// Writer encapsulates to the remote's KEM ephemeral public key
 			ct, ss, err := s.kem.Encapsulate(s.rke)
 			if err != nil {
@@ -611,11 +620,7 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 			out = append(out, ct...)
 			s.ss.MixHash(ct)
 			s.ss.MixKey(ss)
-			ekemDone = true
 		case MessagePatternSKEM:
-			if s.kem == nil {
-				return nil, nil, nil, errors.New("noise: skem token in pattern but no KEMFunc configured")
-			}
 			// Writer encapsulates to the remote's KEM static public key.
 			// Per PQNoise, skem ciphertext is EncryptAndHash'd (not cleartext)
 			// and the shared secret uses MixKeyAndHash for additional transcript
@@ -675,99 +680,58 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	s.ss.Checkpoint()
 
 	var err error
-	ekemDone := false
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
 		case MessagePatternE:
-			if s.kem != nil && !ekemDone {
-				// Hybrid mode: receive composite ephemeral (DH + KEM). After
-				// an ekem in the same message e carries only the DH key.
-				dhLen := s.ss.cs.DHLen()
-				kemLen := s.kem.PublicKeyLen()
-				expected := dhLen + kemLen
-				if len(message) < expected {
-					return nil, nil, nil, ErrShortMessage
-				}
-				// Split into DH and KEM portions
-				if cap(s.re) < dhLen {
-					s.re = make([]byte, dhLen)
-				}
-				s.re = s.re[:dhLen]
-				copy(s.re, message[:dhLen])
+			// The DH key, then (hybrid mode) the KEM key if a later ekem
+			// from us will encapsulate to it.
+			dhLen, kemLen := s.ss.cs.DHLen(), 0
+			if s.eKEM[s.msgIdx] {
+				kemLen = s.kem.PublicKeyLen()
+			}
+			if len(message) < dhLen+kemLen {
+				return nil, nil, nil, ErrShortMessage
+			}
+			if cap(s.re) < dhLen {
+				s.re = make([]byte, dhLen)
+			}
+			s.re = s.re[:dhLen]
+			copy(s.re, message)
+			s.mixEphemeral(s.re)
+			if kemLen > 0 {
 				s.rke = make([]byte, kemLen)
-				copy(s.rke, message[dhLen:expected])
-				s.ss.MixHash(message[:dhLen])
-				s.ss.MixHash(message[dhLen:expected])
-				if s.willPsk {
-					s.ss.MixKey(message[:dhLen])
-					s.ss.MixKey(message[dhLen:expected])
-				}
-				message = message[expected:]
-			} else {
-				expected := s.ss.cs.DHLen()
-				if len(message) < expected {
-					return nil, nil, nil, ErrShortMessage
-				}
-				if cap(s.re) < s.ss.cs.DHLen() {
-					s.re = make([]byte, s.ss.cs.DHLen())
-				}
-				s.re = s.re[:s.ss.cs.DHLen()]
-				copy(s.re, message)
-				s.ss.MixHash(s.re)
-				if s.willPsk {
-					s.ss.MixKey(s.re)
-				}
-				message = message[expected:]
+				copy(s.rke, message[dhLen:])
+				s.mixEphemeral(s.rke)
 			}
+			message = message[dhLen+kemLen:]
 		case MessagePatternS:
+			// s is a single ciphertext over DH || KEM; the KEM part is empty
+			// in classical mode.
+			dhLen, kemLen := s.ss.cs.DHLen(), 0
 			if s.kem != nil {
-				// Hybrid mode: receive composite static (DH + KEM).
-				dhLen := s.ss.cs.DHLen()
-				kemLen := s.kem.PublicKeyLen()
-				expected := dhLen + kemLen
-				if s.ss.hasK {
-					expected += 16
-				}
-				if len(message) < expected {
-					return nil, nil, nil, ErrShortMessage
-				}
-				if len(s.rs) > 0 {
-					return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
-				}
-				var composite []byte
-				composite, err = s.ss.DecryptAndHash(composite, message[:expected])
-				if err != nil {
-					s.ss.Rollback()
-					return nil, nil, nil, err
-				}
-				s.rs = make([]byte, dhLen)
-				copy(s.rs, composite[:dhLen])
-				s.rks = make([]byte, kemLen)
-				copy(s.rks, composite[dhLen:])
-				rsSet = true
-				message = message[expected:]
-			} else {
-				expected := s.ss.cs.DHLen()
-				if s.ss.hasK {
-					expected += 16
-				}
-				if len(message) < expected {
-					return nil, nil, nil, ErrShortMessage
-				}
-				if len(s.rs) > 0 {
-					return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
-				}
-				s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
-				rsSet = true
-				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-					}
-					return nil, nil, nil, err
-				}
-				message = message[expected:]
+				kemLen = s.kem.PublicKeyLen()
 			}
+			expected := dhLen + kemLen
+			if s.ss.hasK {
+				expected += 16
+			}
+			if len(message) < expected {
+				return nil, nil, nil, ErrShortMessage
+			}
+			if len(s.rs) > 0 {
+				return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
+			}
+			s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
+			if err != nil {
+				s.ss.Rollback()
+				s.rs = nil
+				return nil, nil, nil, err
+			}
+			if s.kem != nil {
+				s.rs, s.rks = s.rs[:dhLen:dhLen], s.rs[dhLen:]
+			}
+			rsSet = true
+			message = message[expected:]
 		case MessagePatternDHEE:
 			dh, err := s.ss.cs.DH(s.e.Private, s.re)
 			if err != nil {
@@ -841,9 +805,6 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		case MessagePatternPSK:
 			s.ss.MixKeyAndHash(s.psk)
 		case MessagePatternEKEM:
-			if s.kem == nil {
-				return nil, nil, nil, errors.New("noise: ekem token in pattern but no KEMFunc configured")
-			}
 			// Reader decapsulates using local KEM ephemeral private key
 			expected := s.kem.CiphertextLen()
 			if len(message) < expected {
@@ -861,11 +822,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			s.ss.MixHash(message[:expected])
 			s.ss.MixKey(ss)
 			message = message[expected:]
-			ekemDone = true
 		case MessagePatternSKEM:
-			if s.kem == nil {
-				return nil, nil, nil, errors.New("noise: skem token in pattern but no KEMFunc configured")
-			}
 			// Reader decapsulates using local KEM static private key.
 			// Per PQNoise, skem ciphertext is DecryptAndHash'd (not cleartext)
 			// and the shared secret uses MixKeyAndHash for additional transcript
