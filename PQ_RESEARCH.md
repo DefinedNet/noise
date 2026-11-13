@@ -352,37 +352,48 @@ approach deployed by SSH and TLS.
 
 ## Wire sizes
 
-With X25519 + ML-KEM-768:
+With X25519 + ML-KEM-768 (AES-GCM and ChaCha20-Poly1305 both add a 16 byte
+tag):
 
-| Component              | Size (bytes) |
-|------------------------|-------------|
-| DH public key (X25519) | 32          |
-| KEM public key (ML-KEM)| 1,184       |
-| Hybrid public key (`ehybrid`/`shybrid`) | 1,216 |
-| KEM ciphertext         | 1,088       |
+| Component                                       | Size (bytes) |
+|-------------------------------------------------|--------------|
+| DH public key (X25519), plain `e`               | 32           |
+| KEM public key (ML-KEM)                         | 1,184        |
+| Hybrid public key (`ehybrid`, cleartext `shybrid`) | 1,216     |
+| Encrypted `shybrid` (1,216 + 16 tag)            | 1,232        |
+| KEM ciphertext, `ekem` (always cleartext)       | 1,088        |
+| Encrypted `skem` (1,088 + 16 tag)               | 1,104        |
+| Encrypted empty payload (tag only)              | 16           |
 
-Hybrid IX message sizes (with empty payloads, AESGCM):
+Hybrid IX message sizes (with empty payloads):
 
-| Message | Tokens                          | Approximate size |
-|---------|---------------------------------|-----------------|
-| 1       | ehybrid, shybrid                | 1,216 + 1,216   |
-| 2       | ekem, skem, e, ee, se, shybrid, es | 1,088 + 1,088 + 32 + 1,232 |
-| 3       | skem                            | 1,088           |
+| Message | Tokens                             | Size (bytes)                              |
+|---------|------------------------------------|-------------------------------------------|
+| 1       | ehybrid, shybrid                   | 1,216 + 1,216 = 2,432                     |
+| 2       | ekem, skem, e, ee, se, shybrid, es | 1,088 + 1,104 + 32 + 1,232 + 16 = 3,472   |
+| 3       | skem                               | 1,104 + 16 = 1,120                        |
+| Total   |                                    | 7,024                                     |
 
-Hybrid XX message sizes (with empty payloads, AESGCM):
+Hybrid XX message sizes (with empty payloads):
 
-| Message | Tokens                   | Approximate size |
-|---------|--------------------------|-----------------|
-| 1       | ehybrid                  | 1,216           |
-| 2       | ekem, e, ee, shybrid, es | 1,088 + 32 + 1,232 |
-| 3       | skem, shybrid, se        | 1,088 + 1,232   |
-| 4       | skem                     | 1,088           |
+| Message | Tokens                   | Size (bytes)                      |
+|---------|--------------------------|-----------------------------------|
+| 1       | ehybrid                  | 1,216                             |
+| 2       | ekem, e, ee, shybrid, es | 1,088 + 32 + 1,232 + 16 = 2,368   |
+| 3       | skem, shybrid, se        | 1,104 + 1,232 + 16 = 2,352        |
+| 4       | skem                     | 1,104 + 16 = 1,120                |
+| Total   |                          | 7,056                             |
 
-The responder's `e` is plain, a 32 byte X25519 key. The `shybrid` token adds
-16 bytes of AEAD overhead when encrypted (1,216 + 16 = 1,232). In hybrid IX
-message 1, `shybrid` is sent unencrypted (no key established yet), so it is
-1,216 bytes. DH tokens (`ee`, `es`, `se`) produce
-no wire output — they compute shared secrets from already-exchanged keys.
+The responder's `e` is plain, a 32 byte X25519 key. Once a key has been
+established (in IX and XX, by the `ekem` in message 2), `shybrid`,
+`skem` and the payload are encrypted and each carries a 16 byte tag: an empty
+payload still costs 16 bytes, and an `skem` is 1,088 + 16 = 1,104 bytes. The
+`ekem` ciphertext is always sent in cleartext. In message 1 no key exists yet,
+so `ehybrid`, IX's `shybrid` and the payload are sent unencrypted. DH tokens
+(`ee`, `es`, `se`) produce no wire output — they compute shared secrets from
+already-exchanged keys. A non-empty payload adds its length to each message.
+The tests `TestHandshakeHybridIX` and `TestHandshakeHybridXX` assert these
+sizes.
 
 ## Impact on transport messages
 

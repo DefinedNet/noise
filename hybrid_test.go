@@ -8,6 +8,22 @@ import (
 	"testing"
 )
 
+// tagLen is the size of the AEAD tag that every CipherFunc in this package
+// (AES-GCM and ChaCha20-Poly1305) adds to an encrypted token or payload.
+const tagLen = 16
+
+// handshakePayload is the payload runHandshake sends in handshake message i.
+func handshakePayload(i int) []byte {
+	return []byte(fmt.Sprintf("payload %d", i))
+}
+
+// hybridLens returns the lengths that make up hybrid handshake messages: the
+// DH public key, the KEM public key, the KEM ciphertext, and p(i), the length
+// of the payload runHandshake sends in message i.
+func hybridLens(cs CipherSuite, kem KEMFunc) (dh, pk, ct int, p func(i int) int) {
+	return cs.DHLen(), kem.PublicKeyLen(), kem.CiphertextLen(), func(i int) int { return len(handshakePayload(i)) }
+}
+
 // newHybridKeypair generates a static DH keypair from the cipher suite and a
 // static KEM keypair from kem, the two halves of a shybrid key. Both are
 // provided to Config separately.
@@ -62,7 +78,7 @@ func testHybridHandshake(t *testing.T, pattern HandshakePattern, cs CipherSuite,
 }
 
 // runHandshake runs the handshake described by cfgI and cfgR to completion
-// with a payload of "payload <i>" in message i, checks the payloads and the
+// with handshakePayload(i) in message i, checks the payloads and the
 // transport keys in both directions, and returns the length of each handshake
 // message and both handshake states.
 func runHandshake(t *testing.T, cfgI, cfgR Config) ([]int, *HandshakeState, *HandshakeState) {
@@ -84,7 +100,7 @@ func runHandshake(t *testing.T, cfgI, cfgR Config) ([]int, *HandshakeState, *Han
 	)
 
 	for i, mp := range cfgI.Pattern.Messages {
-		payload := []byte(fmt.Sprintf("payload %d", i))
+		payload := handshakePayload(i)
 
 		if i%2 == 0 {
 			msg, cs1i, cs2i, err = hsI.WriteMessage(nil, payload)
@@ -170,31 +186,37 @@ func TestHandshakeHybridIX(t *testing.T) {
 	sizes := testHybridHandshake(t, HandshakeHybridIX, cs, KEMMLKEM768)
 
 	// The responder's e is plain, so it carries only the DH key.
-	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	dh, pk, ct, p := hybridLens(cs, KEMMLKEM768)
 	assertSizes(t, sizes, []int{
-		(dh + pk) + (dh + pk) + p,                          // ehybrid, shybrid (no key yet), payload
-		ct + (ct + tag) + dh + (dh + pk + tag) + (p + tag), // ekem, skem, e, shybrid, payload
-		(ct + tag) + (p + tag),                             // skem, payload
+		(dh + pk) + (dh + pk) + p(0),                                   // ehybrid, shybrid (no key yet), payload
+		ct + (ct + tagLen) + dh + (dh + pk + tagLen) + (p(1) + tagLen), // ekem, skem, e, shybrid, payload
+		(ct + tagLen) + (p(2) + tagLen),                                // skem, payload
 	})
+}
+
+// wantHybridXXSizes returns the expected message sizes of a HandshakeHybridXX
+// run by testHybridHandshake.
+func wantHybridXXSizes(cs CipherSuite, kem KEMFunc) []int {
+	// The responder's e is plain, so it carries only the DH key.
+	dh, pk, ct, p := hybridLens(cs, kem)
+	return []int{
+		(dh + pk) + p(0), // ehybrid, payload
+		ct + dh + (dh + pk + tagLen) + (p(1) + tagLen),       // ekem, e, shybrid, payload
+		(ct + tagLen) + (dh + pk + tagLen) + (p(2) + tagLen), // skem, shybrid, payload
+		(ct + tagLen) + (p(3) + tagLen),                      // skem, payload
+	}
 }
 
 func TestHandshakeHybridXX(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA256)
 	sizes := testHybridHandshake(t, HandshakeHybridXX, cs, KEMMLKEM768)
-
-	// The responder's e is plain, so it carries only the DH key.
-	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
-	assertSizes(t, sizes, []int{
-		(dh + pk) + p,                            // ehybrid, payload
-		ct + dh + (dh + pk + tag) + (p + tag),    // ekem, e, shybrid, payload
-		(ct + tag) + (dh + pk + tag) + (p + tag), // skem, shybrid, payload
-		(ct + tag) + (p + tag),                   // skem, payload
-	})
+	assertSizes(t, sizes, wantHybridXXSizes(cs, KEMMLKEM768))
 }
 
 func TestHandshakeHybridXX_ChaChaPoly(t *testing.T) {
 	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashBLAKE2s)
-	testHybridHandshake(t, HandshakeHybridXX, cs, KEMMLKEM768)
+	sizes := testHybridHandshake(t, HandshakeHybridXX, cs, KEMMLKEM768)
+	assertSizes(t, sizes, wantHybridXXSizes(cs, KEMMLKEM768))
 }
 
 func TestHandshakeHybridXX_TamperedCiphertext(t *testing.T) {
@@ -684,10 +706,10 @@ func TestHandshakeHybridNKStyle(t *testing.T) {
 		StaticKEMKeypair: kemR,
 	})
 
-	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	dh, pk, ct, p := hybridLens(cs, KEMMLKEM768)
 	assertSizes(t, sizes, []int{
-		(dh + pk) + (ct + tag) + (p + tag), // ehybrid, skem (es set a key), payload
-		ct + dh + (p + tag),                // ekem, e, payload
+		(dh + pk) + (ct + tagLen) + (p(0) + tagLen), // ehybrid, skem (es set a key), payload
+		ct + dh + (p(1) + tagLen),                   // ekem, e, payload
 	})
 	if !bytes.Equal(hsI.PeerStatic(), append(dhR.Public, kemR.Public...)) {
 		t.Error("Initiator has wrong peer static key")
@@ -725,11 +747,11 @@ func TestHandshakeHybridXXEphemeralOnly(t *testing.T) {
 		KEMFunc:       KEMMLKEM768,
 	})
 
-	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	dh, pk, ct, p := hybridLens(cs, KEMMLKEM768)
 	assertSizes(t, sizes, []int{
-		(dh + pk) + p,                    // ehybrid, payload
-		ct + dh + (dh + tag) + (p + tag), // ekem, e, s, payload
-		(dh + tag) + (p + tag),           // s, payload
+		(dh + pk) + p(0), // ehybrid, payload
+		ct + dh + (dh + tagLen) + (p(1) + tagLen), // ekem, e, s, payload
+		(dh + tagLen) + (p(2) + tagLen),           // s, payload
 	})
 	if !bytes.Equal(hsI.PeerStatic(), dhR.Public) {
 		t.Error("Initiator has wrong peer static key")
@@ -762,10 +784,10 @@ func TestHandshakeHybridUnusedKEMKey(t *testing.T) {
 		KEMFunc:     KEMMLKEM768,
 	})
 
-	dh, pk, ct, tag, p := cs.DHLen(), KEMMLKEM768.PublicKeyLen(), KEMMLKEM768.CiphertextLen(), 16, len("payload 0")
+	dh, pk, ct, p := hybridLens(cs, KEMMLKEM768)
 	assertSizes(t, sizes, []int{
-		(dh + pk) + p,              // ehybrid, payload
-		(dh + pk) + ct + (p + tag), // ehybrid, ekem, payload
+		(dh + pk) + p(0),                 // ehybrid, payload
+		(dh + pk) + ct + (p(1) + tagLen), // ehybrid, ekem, payload
 	})
 }
 
