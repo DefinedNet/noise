@@ -23,9 +23,11 @@ ephemeral ML-KEM key, `shybrid` a static X25519 key and a static ML-KEM key.
 Plain `e` and `s` stay X25519-only (see [Handshake patterns](#handshake-patterns)).
 Classical DH tokens (`ee`, `es`, `se`) operate on the X25519 keys. KEM tokens
 (`ekem`, `skem`) encapsulate to the ML-KEM keys from the peer's `ehybrid` and
-`shybrid`. Both mix shared secrets into the same chaining key. Six independent
-key agreement operations (3 DH + 3 KEM) provide defense in depth — an attacker
-must break all of them.
+`shybrid`. Both mix shared secrets into the same chaining key, six in all
+(3 DH + 3 KEM). A passive attacker must recover every one of them to read the
+traffic. Impersonating one side takes breaking both of that side's static
+keys: its X25519 key, for `es` or `se`, and its ML-KEM key, for the `skem`
+sealed to it.
 
 ### Security argument
 
@@ -117,11 +119,15 @@ X25519 and ML-KEM-768:
 
 Plain `e` and `s` carry only an X25519 key (32 B, or 48 B for an encrypted
 `s`), in hybrid handshakes as in classical ones. Every `ekem` must follow an
-`ehybrid` from the peer, and every `skem` a `shybrid` from the peer, in an
-earlier message or as a pre-message. `NewHandshakeState` rejects patterns that
-break this, as well as `ehybrid` pre-messages, for which `Config` has no
-field. An `ehybrid` or `shybrid` whose ML-KEM key no token uses is allowed,
-only wasteful.
+`ehybrid` from the peer in an earlier message. Every `skem` must follow a
+`shybrid` from the peer, in an earlier message or as a pre-message.
+`NewHandshakeState` rejects patterns that break this, `ehybrid` pre-messages
+(`Config` has no field for one), and a side that sends more than one static
+(`s` or `shybrid`) or ephemeral (`e` or `ehybrid`) key. It also checks the
+lengths of the static keys a `shybrid` needs, that a side opening an `skem`
+has its ML-KEM private key, and that `PeerStaticKEM` is set only next to a
+`shybrid` pre-message from the peer. An `ehybrid` or `shybrid` whose ML-KEM
+key no token uses is allowed, only wasteful.
 
 KEM tokens are ordered before DH tokens within each message, following [PQNoise
 convention][pqnoise-asymmetry]. This ensures KEM-derived keys protect
@@ -168,9 +174,20 @@ Security properties:
 
 | Property                 | Classical (DH) | Post-quantum (KEM)  |
 |--------------------------|----------------|---------------------|
-| Forward secrecy          | `ee`           | `ekem`              |
-| Responder authentication | `es`           | `skem` (msg 2)      |
-| Initiator authentication | `se`           | `skem` (msg 3)      |
+| Forward secrecy          | `ee` (msg 2)   | `ekem` (msg 2)      |
+| Responder authentication | `es` (msg 2)   | `skem` (msg 3)      |
+| Initiator authentication | `se` (msg 2)   | `skem` (msg 2)      |
+
+A KEM key is proven only when its owner sends something encrypted under a
+secret sealed to it. The initiator's ML-KEM key is proven by msg 3. The
+responder's is proven only by the first transport message the responder
+sends, and the initiator completes the handshake before that. Until then, an
+attacker who broke only the responder's X25519 key can make the initiator
+accept msg 2, though it cannot derive the session keys or read anything sent
+after it. An application should treat the responder as post-quantum
+authenticated only once a transport message from it decrypts. Classical IX
+has the mirror image: the responder completes before the initiator has proven
+its static key, which the initiator's first transport message does.
 
 ### Hybrid XX (4 messages)
 
@@ -187,9 +204,13 @@ Security properties:
 
 | Property                 | Classical (DH) | Post-quantum (KEM)  |
 |--------------------------|----------------|---------------------|
-| Forward secrecy          | `ee`           | `ekem`              |
-| Responder authentication | `es`           | `skem` (msg 3)      |
-| Initiator authentication | `se`           | `skem` (msg 4)      |
+| Forward secrecy          | `ee` (msg 2)   | `ekem` (msg 2)      |
+| Responder authentication | `es` (msg 2)   | `skem` (msg 3)      |
+| Initiator authentication | `se` (msg 3)   | `skem` (msg 4)      |
+
+The responder's ML-KEM key is proven by msg 4. The initiator's is proven
+only by the initiator's first transport message, so here it is the responder
+that completes before the peer's ML-KEM key is confirmed.
 
 ### Why not 3-message hybrid XX?
 
@@ -392,8 +413,8 @@ payload still costs 16 bytes, and an `skem` is 1,088 + 16 = 1,104 bytes. The
 so `ehybrid`, IX's `shybrid` and the payload are sent unencrypted. DH tokens
 (`ee`, `es`, `se`) produce no wire output — they compute shared secrets from
 already-exchanged keys. A non-empty payload adds its length to each message.
-The tests `TestHandshakeHybridIX` and `TestHandshakeHybridXX` assert these
-sizes.
+The tests `TestHandshakeHybridIX` and `TestHandshakeHybridXX` check each
+message's size against these formulas, with a short non-empty payload.
 
 ## Impact on transport messages
 

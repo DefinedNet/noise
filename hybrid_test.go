@@ -534,12 +534,21 @@ func TestHybridEphemeralPreMessageRejected(t *testing.T) {
 		}
 	}
 
-	// The same pattern without the pre-message, or with a plain e
-	// pre-message, which carries only a DH key, is accepted.
-	for _, rsp := range [][]MessagePattern{nil, {MessagePatternE}} {
+	// The same pattern without the pre-message is accepted, and so is a plain
+	// e pre-message, which carries only a DH key. The responder then must not
+	// send another e.
+	msgsPreE := [][]MessagePattern{
+		{MessagePatternEHybrid},
+		{MessagePatternEKEM, MessagePatternDHEE},
+	}
+	for _, tc := range []struct {
+		rsp  []MessagePattern
+		msgs [][]MessagePattern
+	}{{nil, msgs}, {[]MessagePattern{MessagePatternE}, msgsPreE}} {
+		rsp := tc.rsp
 		if _, err := NewHandshakeState(Config{
 			CipherSuite: cs,
-			Pattern:     HandshakePattern{Name: "hybridpre", Messages: msgs, ResponderPreMessages: rsp},
+			Pattern:     HandshakePattern{Name: "hybridpre", Messages: tc.msgs, ResponderPreMessages: rsp},
 			Initiator:   true,
 			KEMFunc:     KEMMLKEM768,
 		}); err != nil {
@@ -653,6 +662,64 @@ func TestHybridPatternValidation(t *testing.T) {
 			wantErr:    "no PeerStaticKEM configured",
 		},
 		{
+			name:       "shybrid pre-message receiver with empty PeerStatic",
+			pattern:    hybridNKTest,
+			initiators: initiatorOnly,
+			mod:        func(c *Config) { c.PeerStatic = nil },
+			wantErr:    "needs a 32 byte PeerStatic and a 1184 byte PeerStaticKEM",
+		},
+		{
+			name:       "PeerStaticKEM without a shybrid pre-message",
+			pattern:    HandshakeHybridXX,
+			initiators: both,
+			mod:        func(c *Config) { c.PeerStaticKEM = kem.Public },
+			wantErr:    "PeerStaticKEM configured but the peer's pre-messages contain no shybrid",
+		},
+		{
+			name:       "PeerStaticKEM in a classical handshake",
+			pattern:    HandshakeXX,
+			initiators: both,
+			mod: func(c *Config) {
+				c.KEMFunc, c.StaticKEMKeypair, c.PeerStaticKEM = nil, KEMKey{}, kem.Public
+			},
+			wantErr: "PeerStaticKEM configured but the peer's pre-messages contain no shybrid",
+		},
+		{
+			name: "s and shybrid from one side",
+			pattern: HandshakePattern{Messages: [][]MessagePattern{
+				{EH, S}, {EKEM, E, ee}, {SH}}},
+			initiators: both,
+			wantErr:    "the initiator sends more than one s or shybrid",
+		},
+		{
+			name: "two ephemerals from one side",
+			pattern: HandshakePattern{Messages: [][]MessagePattern{
+				{EH}, {EKEM, E, ee}, {E}}},
+			initiators: both,
+			wantErr:    "the initiator sends more than one e or ehybrid",
+		},
+		{
+			name:       "StaticKEMKeypair without a private key",
+			pattern:    HandshakeHybridIX,
+			initiators: both,
+			mod:        func(c *Config) { c.StaticKEMKeypair = KEMKey{Public: kem.Public} },
+			wantErr:    "StaticKEMKeypair has no private key",
+		},
+		{
+			name:       "short StaticKEMKeypair.Public",
+			pattern:    HandshakeHybridIX,
+			initiators: both,
+			mod:        func(c *Config) { c.StaticKEMKeypair = KEMKey{Private: kem.Private, Public: kem.Public[:100]} },
+			wantErr:    "shybrid needs a 1184 byte StaticKEMKeypair.Public, got 100",
+		},
+		{
+			name:       "short StaticKeypair.Public",
+			pattern:    HandshakeHybridIX,
+			initiators: both,
+			mod:        func(c *Config) { c.StaticKeypair = DHKey{Private: dh.Private, Public: dh.Public[:31]} },
+			wantErr:    "shybrid needs a 32 byte StaticKeypair.Public, got 31",
+		},
+		{
 			name: "shybrid pre-message without KEMFunc",
 			pattern: HandshakePattern{ResponderPreMessages: []MessagePattern{SH},
 				Messages: [][]MessagePattern{{E, es}, {E, ee}}},
@@ -673,6 +740,19 @@ func TestHybridPatternValidation(t *testing.T) {
 				PeerStaticKEM:    kem.Public,
 			}
 			c.Pattern.Name = "validationtest"
+			// PeerStaticKEM is only allowed next to a shybrid pre-message
+			// from the peer.
+			peerPre := tc.pattern.ResponderPreMessages
+			if !initiator {
+				peerPre = tc.pattern.InitiatorPreMessages
+			}
+			hasPeerSH := false
+			for _, tok := range peerPre {
+				hasPeerSH = hasPeerSH || tok == SH
+			}
+			if !hasPeerSH {
+				c.PeerStaticKEM = nil
+			}
 			if tc.mod != nil {
 				tc.mod(&c)
 			}

@@ -483,6 +483,18 @@ func validateKEM(c Config) error {
 		return p.ResponderPreMessages
 	}
 
+	self := 0
+	if !c.Initiator {
+		self = 1
+	}
+	// PeerStaticKEM only means something next to a shybrid pre-message from
+	// the peer. Anywhere else PeerStatic would report a KEM key the peer
+	// never sent.
+	peerPreSHybrid := slices.Contains(preMessages(1-self), MessagePatternSHybrid)
+	if len(c.PeerStaticKEM) > 0 && !peerPreSHybrid {
+		return errors.New("noise: PeerStaticKEM configured but the peer's pre-messages contain no shybrid")
+	}
+
 	// DHFunc is always present via CipherSuite, but KEMFunc is optional, so
 	// check both directions: KEM tokens without KEMFunc and KEMFunc without
 	// KEM tokens.
@@ -526,19 +538,68 @@ func validateKEM(c Config) error {
 		}
 	}
 
-	self := 0
-	if !c.Initiator {
-		self = 1
+	// Each side has one static and one ephemeral key, so it sends each at
+	// most once, plain or hybrid, counting pre-messages. A second one would
+	// overwrite the first on the reader, or fail with "rs is not nil".
+	for side, name := range []string{"initiator", "responder"} {
+		var statics, ephemerals int
+		count := func(msg []MessagePattern) {
+			for _, tok := range msg {
+				switch tok {
+				case MessagePatternS, MessagePatternSHybrid:
+					statics++
+				case MessagePatternE, MessagePatternEHybrid:
+					ephemerals++
+				}
+			}
+		}
+		count(preMessages(side))
+		for i := side; i < len(p.Messages); i += 2 {
+			count(p.Messages[i])
+		}
+		if statics > 1 {
+			return fmt.Errorf("noise: the %s sends more than one s or shybrid", name)
+		}
+		if ephemerals > 1 {
+			return fmt.Errorf("noise: the %s sends more than one e or ehybrid", name)
+		}
 	}
+
+	// The reader splits a shybrid at DHLen, so both halves must have the
+	// right length, or the peer fails with an authentication error.
+	dhLen, kemLen := c.CipherSuite.DHLen(), c.KEMFunc.PublicKeyLen()
 	sendsSHybrid := slices.Contains(preMessages(self), MessagePatternSHybrid)
-	for i := self; i < len(p.Messages); i += 2 {
-		sendsSHybrid = sendsSHybrid || slices.Contains(p.Messages[i], MessagePatternSHybrid)
+	peerSendsSKEM := false
+	for i, msg := range p.Messages {
+		if i%2 == self {
+			sendsSHybrid = sendsSHybrid || slices.Contains(msg, MessagePatternSHybrid)
+		} else {
+			peerSendsSKEM = peerSendsSKEM || slices.Contains(msg, MessagePatternSKEM)
+		}
 	}
-	if sendsSHybrid && len(c.StaticKEMKeypair.Public) == 0 {
-		return errors.New("noise: pattern has this side send shybrid but no StaticKEMKeypair configured")
+	if sendsSHybrid {
+		if len(c.StaticKEMKeypair.Public) == 0 {
+			return errors.New("noise: pattern has this side send shybrid but no StaticKEMKeypair configured")
+		}
+		if len(c.StaticKeypair.Public) != dhLen {
+			return fmt.Errorf("noise: shybrid needs a %d byte StaticKeypair.Public, got %d", dhLen, len(c.StaticKeypair.Public))
+		}
+		if len(c.StaticKEMKeypair.Public) != kemLen {
+			return fmt.Errorf("noise: shybrid needs a %d byte StaticKEMKeypair.Public, got %d", kemLen, len(c.StaticKEMKeypair.Public))
+		}
 	}
-	if slices.Contains(preMessages(1-self), MessagePatternSHybrid) && len(c.PeerStaticKEM) == 0 {
-		return errors.New("noise: peer's pre-messages contain shybrid but no PeerStaticKEM configured")
+	// Opening the peer's skem needs the private half.
+	if peerSendsSKEM && len(c.StaticKEMKeypair.Private) == 0 {
+		return errors.New("noise: the peer sends skem but StaticKEMKeypair has no private key")
+	}
+	if peerPreSHybrid {
+		if len(c.PeerStaticKEM) == 0 {
+			return errors.New("noise: peer's pre-messages contain shybrid but no PeerStaticKEM configured")
+		}
+		if len(c.PeerStatic) != dhLen || len(c.PeerStaticKEM) != kemLen {
+			return fmt.Errorf("noise: peer's shybrid pre-message needs a %d byte PeerStatic and a %d byte PeerStaticKEM, got %d and %d",
+				dhLen, kemLen, len(c.PeerStatic), len(c.PeerStaticKEM))
+		}
 	}
 	return nil
 }
@@ -929,7 +990,16 @@ func (s *HandshakeState) ChannelBinding() []byte {
 
 // PeerStatic returns the static public key provided by the remote peer during
 // a handshake. If the peer's static key is a hybrid one (shybrid), this returns
-// the DH public key followed by the KEM public key.
+// the DH public key followed by the KEM public key. Callers that check the key
+// against a certificate or allowlist must check all of it: a KEM half the
+// caller doesn't vouch for lets whoever holds its private key read the session.
+//
+// In a hybrid handshake the peer's KEM key is proven only once the peer sends
+// something encrypted under a secret sealed to it with skem. In IXhybrid that
+// means the initiator has the responder's KEM key confirmed only when the
+// first transport message from the responder decrypts, not when the handshake
+// completes. Until then, an attacker who broke the responder's DH key can send
+// a msg 2 that the initiator accepts, though it cannot read anything after it.
 func (s *HandshakeState) PeerStatic() []byte {
 	if len(s.rks) == 0 {
 		return s.rs
@@ -947,13 +1017,14 @@ func (s *HandshakeState) MessageIndex() int {
 
 // PeerEphemeral returns the ephemeral key provided by the remote peer during
 // a handshake. It is an error to call this method if a handshake message
-// containing a static key has not been read.
+// containing a static key has not been read. For an ehybrid this is only the
+// DH key; unlike PeerStatic, the KEM half is not included.
 func (s *HandshakeState) PeerEphemeral() []byte {
 	return s.re
 }
 
 // LocalEphemeral returns the local ephemeral key pair generated during
-// a handshake.
+// a handshake. For an ehybrid this is only the DH key pair.
 func (s *HandshakeState) LocalEphemeral() DHKey {
 	return s.e
 }
