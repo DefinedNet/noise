@@ -147,7 +147,7 @@ func TestTranscriptDigest(t *testing.T) {
 
 func recorder(h hash.Hash) func(string, []byte) {
 	return func(label string, b []byte) {
-		fmt.Fprintf(h, "%s:%d:", label, len(b))
+		_, _ = fmt.Fprintf(h, "%s:%d:", label, len(b))
 		h.Write(b)
 	}
 }
