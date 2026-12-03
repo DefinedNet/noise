@@ -124,9 +124,6 @@ type symmetricState struct {
 	hasK bool
 	ck   []byte
 	h    []byte
-
-	prevCK []byte
-	prevH  []byte
 }
 
 func (s *symmetricState) InitializeSymmetric(handshakeName []byte) {
@@ -203,27 +200,6 @@ func (s *symmetricState) Split() (*CipherState, *CipherState) {
 	s1.c = s.cs.Cipher(s1.k)
 	s2.c = s.cs.Cipher(s2.k)
 	return s1, s2
-}
-
-func (s *symmetricState) Checkpoint() {
-	if len(s.ck) > cap(s.prevCK) {
-		s.prevCK = make([]byte, len(s.ck))
-	}
-	s.prevCK = s.prevCK[:len(s.ck)]
-	copy(s.prevCK, s.ck)
-
-	if len(s.h) > cap(s.prevH) {
-		s.prevH = make([]byte, len(s.h))
-	}
-	s.prevH = s.prevH[:len(s.h)]
-	copy(s.prevH, s.h)
-}
-
-func (s *symmetricState) Rollback() {
-	s.ck = s.ck[:len(s.prevCK)]
-	copy(s.ck, s.prevCK)
-	s.h = s.h[:len(s.prevH)]
-	copy(s.h, s.prevH)
 }
 
 // A MessagePattern is a single message or operation used in a Noise handshake.
@@ -309,6 +285,10 @@ type HandshakeState struct {
 	ks  KEMKey  // local static KEM keypair, sent in our shybrid
 	rke []byte  // remote party's ephemeral KEM public key, from its ehybrid
 	rks []byte  // remote party's static KEM public key, from its shybrid
+
+	// saved is what ReadMessage restores when it rejects a message. Its
+	// buffers are reused from call to call.
+	saved handshakeSnapshot
 }
 
 // A Config provides the details necessary to process a Noise handshake. It is
@@ -772,7 +752,12 @@ func (s *HandshakeState) SetPresharedKey(psk []byte) error {
 // if any to out. If the handshake is completed by the call, two CipherStates
 // will be returned, one is used for encryption of messages to the remote peer,
 // the other is used for decryption of messages from the remote peer. It is an
-// error to call this method out of sync with the handshake pattern.
+// error to call this method out of sync with the handshake pattern. If
+// ReadMessage returns an error, the HandshakeState is as it was before the
+// call, so the genuine message can still be read after a forged or corrupted
+// one. The one exception is PeerEphemeral, which keeps the ephemeral key of
+// the rejected message: a responder that fails to read an IK message passes
+// it to HandshakeXXfallback.
 func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState, *CipherState, error) {
 	if s.shouldWrite {
 		return nil, nil, nil, errors.New("noise: unexpected call to ReadMessage should be WriteMessage")
@@ -780,10 +765,49 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	if s.msgIdx > len(s.messagePatterns)-1 {
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
+	s.save()
+	out, cs1, cs2, err := s.readMessage(out, message)
+	if err != nil {
+		s.restore()
+	}
+	return out, cs1, cs2, err
+}
 
-	rsSet := false
-	s.ss.Checkpoint()
+// handshakeSnapshot is the part of a HandshakeState that ReadMessage restores
+// after rejecting a message. rs only needs a flag: reading a static key into
+// a non-empty rs is an error before anything changes. rke and rks are only
+// ever replaced, never written through, so their slice headers are enough.
+type handshakeSnapshot struct {
+	cs       CipherState
+	hasK     bool
+	ck, h    []byte
+	rsEmpty  bool
+	rke, rks []byte
+}
 
+func (s *HandshakeState) save() {
+	v := &s.saved
+	v.cs, v.hasK = s.ss.CipherState, s.ss.hasK
+	v.ck = append(v.ck[:0], s.ss.ck...)
+	v.h = append(v.h[:0], s.ss.h...)
+	v.rsEmpty = len(s.rs) == 0
+	v.rke, v.rks = s.rke, s.rks
+}
+
+func (s *HandshakeState) restore() {
+	v := &s.saved
+	s.ss.CipherState, s.ss.hasK = v.cs, v.hasK
+	s.ss.ck = append(s.ss.ck[:0], v.ck...)
+	s.ss.h = append(s.ss.h[:0], v.h...)
+	if v.rsEmpty {
+		s.rs = nil
+	}
+	s.rke, s.rks = v.rke, v.rks
+}
+
+// readMessage is ReadMessage after its sequencing checks, which leave the
+// HandshakeState untouched.
+func (s *HandshakeState) readMessage(out, message []byte) ([]byte, *CipherState, *CipherState, error) {
 	var err error
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
@@ -827,23 +851,15 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 			s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
 			if err != nil {
-				s.ss.Rollback()
-				s.rs = nil
 				return nil, nil, nil, err
 			}
 			if msg == MessagePatternSHybrid {
 				s.rs, s.rks = s.rs[:dhLen:dhLen], s.rs[dhLen:]
 			}
-			rsSet = true
 			message = message[expected:]
 		case MessagePatternDHEE:
 			dh, err := s.ss.cs.DH(s.e.Private, s.re)
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
@@ -851,22 +867,12 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if s.initiator {
 				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
 				dh, err := s.ss.cs.DH(s.s.Private, s.re)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
@@ -875,22 +881,12 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if s.initiator {
 				dh, err := s.ss.cs.DH(s.s.Private, s.re)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
 				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
@@ -898,11 +894,6 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		case MessagePatternDHSS:
 			dh, err := s.ss.cs.DH(s.s.Private, s.rs)
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
@@ -916,11 +907,6 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 			ss, err := s.kem.Decapsulate(s.ke.Private, message[:expected])
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, fmt.Errorf("noise: KEM Decapsulate (ekem): %w", err)
 			}
 			s.ss.MixHash(message[:expected])
@@ -941,20 +927,10 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			var ct []byte
 			ct, err = s.ss.DecryptAndHash(ct, message[:expected])
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, err
 			}
 			ss, err := s.kem.Decapsulate(s.ks.Private, ct)
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, fmt.Errorf("noise: KEM Decapsulate (skem): %w", err)
 			}
 			s.ss.MixKeyAndHash(ss)
@@ -963,11 +939,6 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	}
 	out, err = s.ss.DecryptAndHash(out, message)
 	if err != nil {
-		s.ss.Rollback()
-		if rsSet {
-			s.rs = nil
-			s.rks = nil
-		}
 		return nil, nil, nil, err
 	}
 	s.shouldWrite = true
@@ -1018,7 +989,8 @@ func (s *HandshakeState) MessageIndex() int {
 // PeerEphemeral returns the ephemeral key provided by the remote peer during
 // a handshake. It is an error to call this method if a handshake message
 // containing a static key has not been read. For an ehybrid this is only the
-// DH key; unlike PeerStatic, the KEM half is not included.
+// DH key; unlike PeerStatic, the KEM half is not included. The returned slice
+// is overwritten by the next ReadMessage, so copy it to keep it.
 func (s *HandshakeState) PeerEphemeral() []byte {
 	return s.re
 }
