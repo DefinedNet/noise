@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"slices"
 )
 
 // A CipherState provides symmetric encryption and decryption after a successful
@@ -245,6 +246,38 @@ const (
 	MessagePatternDHSE
 	MessagePatternDHSS
 	MessagePatternPSK
+
+	// Tokens for hybrid post-quantum handshakes, which run a KEM such as
+	// ML-KEM-768 next to the DH function (see PQ_RESEARCH.md). A pattern that
+	// uses any of them requires Config.KEMFunc. MessagePatternE and
+	// MessagePatternS always carry only a DH public key, even when KEMFunc is
+	// set; a KEM public key is sent only by ehybrid and shybrid. DH tokens
+	// (ee, es, se, ss) operate on the DH keys, ekem and skem on the KEM keys.
+
+	// MessagePatternEKEM ("ekem", eprint.iacr.org/2022/539) encapsulates to
+	// the remote party's ephemeral KEM key, which must have arrived in an
+	// earlier ehybrid from that party. The ciphertext (CiphertextLen bytes)
+	// is sent in cleartext and MixHash'd; the shared secret is MixKey'd.
+	MessagePatternEKEM
+	// MessagePatternSKEM ("skem", eprint.iacr.org/2022/539) encapsulates to
+	// the remote party's static KEM key, which must have arrived in an
+	// earlier shybrid from that party or in a shybrid pre-message. The
+	// ciphertext is sent with EncryptAndHash (CiphertextLen bytes, plus a
+	// 16 byte tag once a key is set); the shared secret is MixKeyAndHash'd.
+	MessagePatternSKEM
+	// MessagePatternEHybrid ("ehybrid") is a hybrid ephemeral key: it
+	// generates a DH and a KEM ephemeral keypair and sends the DH public key
+	// (DHLen bytes) followed by the KEM public key (PublicKeyLen bytes) in
+	// cleartext. Each part is MixHash'd separately and, when a PSK is used,
+	// MixKey'd, as e does for its single key. It supplies the key for a later
+	// ekem from the peer. It cannot be used as a pre-message.
+	MessagePatternEHybrid
+	// MessagePatternSHybrid ("shybrid") is a hybrid static key: the DH public
+	// key followed by the KEM public key, sent as a single EncryptAndHash
+	// block (one 16 byte tag once a key is set). It supplies the key for a
+	// later skem from the peer. As a pre-message it hashes the DH key, then
+	// the KEM key.
+	MessagePatternSHybrid
 )
 
 // MaxMsgLen is the maximum number of bytes that can be sent in a single Noise
@@ -266,6 +299,16 @@ type HandshakeState struct {
 	initiator       bool
 	msgIdx          int
 	rng             io.Reader
+
+	// KEM fields for hybrid post-quantum handshakes. ehybrid and shybrid
+	// carry a DH key, kept in e/s/re/rs like the one in e and s, and a KEM
+	// key, kept in ke/ks/rke/rks. DH tokens (ee/es/se/ss) use the former,
+	// KEM tokens (ekem/skem) the latter.
+	kem KEMFunc // KEM algorithm, nil for classical-only handshakes
+	ke  KEMKey  // local ephemeral KEM keypair, from our ehybrid
+	ks  KEMKey  // local static KEM keypair, sent in our shybrid
+	rke []byte  // remote party's ephemeral KEM public key, from its ehybrid
+	rks []byte  // remote party's static KEM public key, from its shybrid
 }
 
 // A Config provides the details necessary to process a Noise handshake. It is
@@ -311,6 +354,23 @@ type Config struct {
 	// PeerEphemeral is the ephemeral public key of the remote peer that was
 	// provided as a pre-message in the handshake.
 	PeerEphemeral []byte
+
+	// KEMFunc is the KEM algorithm for hybrid post-quantum handshakes. It
+	// must be set if and only if the pattern contains ehybrid, shybrid, ekem
+	// or skem tokens. ehybrid and shybrid send a KEM public key next to the
+	// DH one, and ekem/skem encapsulate to it. Plain e and s still send only
+	// a DH key when KEMFunc is set. It also adds the KEM name to the
+	// protocol name.
+	KEMFunc KEMFunc
+
+	// StaticKEMKeypair is this peer's static KEM keypair, required if this
+	// peer sends a shybrid token or has one in its pre-messages.
+	StaticKEMKeypair KEMKey
+
+	// PeerStaticKEM is the static KEM public key of the remote peer that was
+	// provided as a pre-message, required if the remote peer's pre-messages
+	// contain shybrid. Its DH half goes in PeerStatic.
+	PeerStaticKEM []byte
 }
 
 // NewHandshakeState starts a new handshake using the provided configuration.
@@ -319,6 +379,9 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		s:               c.StaticKeypair,
 		e:               c.EphemeralKeypair,
 		rs:              c.PeerStatic,
+		kem:             c.KEMFunc,
+		ks:              c.StaticKEMKeypair,
+		rks:             c.PeerStaticKEM,
 		messagePatterns: c.Pattern.Messages,
 		shouldWrite:     c.Initiator,
 		initiator:       c.Initiator,
@@ -326,6 +389,10 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 	}
 	if hs.rng == nil {
 		hs.rng = rand.Reader
+	}
+
+	if err := validateKEM(c); err != nil {
+		return nil, err
 	}
 	if len(c.PeerEphemeral) > 0 {
 		hs.re = make([]byte, len(c.PeerEphemeral))
@@ -353,33 +420,197 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 		}
 	}
 
-	hs.ss.InitializeSymmetric([]byte("Noise_" + c.Pattern.Name + pskModifier + "_" + string(hs.ss.cs.Name())))
+	// For hybrid handshakes, the protocol name includes both DH and KEM names.
+	csName := string(hs.ss.cs.Name())
+	if c.KEMFunc != nil {
+		csName = hs.ss.cs.DHName() + "+" + c.KEMFunc.KEMName() + "_" + hs.ss.cs.CipherName() + "_" + hs.ss.cs.HashName()
+	}
+
+	hs.ss.InitializeSymmetric([]byte("Noise_" + c.Pattern.Name + pskModifier + "_" + csName))
 	hs.ss.MixHash(c.Prologue)
-	for _, m := range c.Pattern.InitiatorPreMessages {
-		switch {
-		case c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.s.Public)
-		case c.Initiator && m == MessagePatternE:
-			hs.ss.MixHash(hs.e.Public)
-		case !c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.rs)
-		case !c.Initiator && m == MessagePatternE:
-			hs.ss.MixHash(hs.re)
+	// A pre-message hashes its DH public key and, for shybrid, then its KEM
+	// public key. local is true for this side's own pre-messages.
+	mixPreMessage := func(m MessagePattern, local bool) {
+		switch m {
+		case MessagePatternE:
+			if local {
+				hs.ss.MixHash(hs.e.Public)
+			} else {
+				hs.ss.MixHash(hs.re)
+			}
+		case MessagePatternS, MessagePatternSHybrid:
+			if local {
+				hs.ss.MixHash(hs.s.Public)
+			} else {
+				hs.ss.MixHash(hs.rs)
+			}
+			if m == MessagePatternSHybrid {
+				if local {
+					hs.ss.MixHash(hs.ks.Public)
+				} else {
+					hs.ss.MixHash(hs.rks)
+				}
+			}
 		}
+	}
+	for _, m := range c.Pattern.InitiatorPreMessages {
+		mixPreMessage(m, c.Initiator)
 	}
 	for _, m := range c.Pattern.ResponderPreMessages {
-		switch {
-		case !c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.s.Public)
-		case !c.Initiator && m == MessagePatternE:
-			hs.ss.MixHash(hs.e.Public)
-		case c.Initiator && m == MessagePatternS:
-			hs.ss.MixHash(hs.rs)
-		case c.Initiator && m == MessagePatternE:
-			hs.ss.MixHash(hs.re)
-		}
+		mixPreMessage(m, !c.Initiator)
 	}
 	return hs, nil
+}
+
+func isKEMToken(m MessagePattern) bool {
+	switch m {
+	case MessagePatternEHybrid, MessagePatternSHybrid, MessagePatternEKEM, MessagePatternSKEM:
+		return true
+	}
+	return false
+}
+
+// validateKEM checks that the KEM tokens of c.Pattern fit together and with
+// the KEM fields of c.
+func validateKEM(c Config) error {
+	p := c.Pattern
+	// preMessages returns the pre-messages of the initiator (side 0) or the
+	// responder (side 1). Message i is sent by side i%2.
+	preMessages := func(side int) []MessagePattern {
+		if side == 0 {
+			return p.InitiatorPreMessages
+		}
+		return p.ResponderPreMessages
+	}
+
+	self := 0
+	if !c.Initiator {
+		self = 1
+	}
+	// PeerStaticKEM only means something next to a shybrid pre-message from
+	// the peer. Anywhere else PeerStatic would report a KEM key the peer
+	// never sent.
+	peerPreSHybrid := slices.Contains(preMessages(1-self), MessagePatternSHybrid)
+	if len(c.PeerStaticKEM) > 0 && !peerPreSHybrid {
+		return errors.New("noise: PeerStaticKEM configured but the peer's pre-messages contain no shybrid")
+	}
+
+	// DHFunc is always present via CipherSuite, but KEMFunc is optional, so
+	// check both directions: KEM tokens without KEMFunc and KEMFunc without
+	// KEM tokens.
+	hasKEMTokens := slices.ContainsFunc(p.InitiatorPreMessages, isKEMToken) ||
+		slices.ContainsFunc(p.ResponderPreMessages, isKEMToken)
+	for _, msg := range p.Messages {
+		hasKEMTokens = hasKEMTokens || slices.ContainsFunc(msg, isKEMToken)
+	}
+	if hasKEMTokens && c.KEMFunc == nil {
+		return errors.New("noise: pattern contains ehybrid/shybrid/ekem/skem tokens but no KEMFunc configured")
+	}
+	if c.KEMFunc != nil && !hasKEMTokens {
+		return errors.New("noise: KEMFunc configured but pattern contains no ehybrid/shybrid/ekem/skem tokens")
+	}
+	if !hasKEMTokens {
+		return nil
+	}
+
+	// Config has no field for an ephemeral KEM keypair.
+	if slices.Contains(p.InitiatorPreMessages, MessagePatternEHybrid) ||
+		slices.Contains(p.ResponderPreMessages, MessagePatternEHybrid) {
+		return errors.New("noise: ehybrid pre-messages are not supported")
+	}
+
+	// Every ekem and skem needs a KEM key from the peer to encapsulate to.
+	fromPeer := func(i int, tok MessagePattern) bool {
+		for k := i - 1; k >= 0; k -= 2 {
+			if slices.Contains(p.Messages[k], tok) {
+				return true
+			}
+		}
+		return false
+	}
+	for i, msg := range p.Messages {
+		if slices.Contains(msg, MessagePatternEKEM) && !fromPeer(i, MessagePatternEHybrid) {
+			return fmt.Errorf("noise: ekem in message %d has no earlier ehybrid from the peer to encapsulate to", i+1)
+		}
+		if slices.Contains(msg, MessagePatternSKEM) && !fromPeer(i, MessagePatternSHybrid) &&
+			!slices.Contains(preMessages(1-i%2), MessagePatternSHybrid) {
+			return fmt.Errorf("noise: skem in message %d has no earlier shybrid from the peer, in a message or pre-message, to encapsulate to", i+1)
+		}
+	}
+
+	// Each side has one static and one ephemeral key, so it sends each at
+	// most once, plain or hybrid, counting pre-messages. A second one would
+	// overwrite the first on the reader, or fail with "rs is not nil".
+	for side, name := range []string{"initiator", "responder"} {
+		var statics, ephemerals int
+		count := func(msg []MessagePattern) {
+			for _, tok := range msg {
+				switch tok {
+				case MessagePatternS, MessagePatternSHybrid:
+					statics++
+				case MessagePatternE, MessagePatternEHybrid:
+					ephemerals++
+				}
+			}
+		}
+		count(preMessages(side))
+		for i := side; i < len(p.Messages); i += 2 {
+			count(p.Messages[i])
+		}
+		if statics > 1 {
+			return fmt.Errorf("noise: the %s sends more than one s or shybrid", name)
+		}
+		if ephemerals > 1 {
+			return fmt.Errorf("noise: the %s sends more than one e or ehybrid", name)
+		}
+	}
+
+	// The reader splits a shybrid at DHLen, so both halves must have the
+	// right length, or the peer fails with an authentication error.
+	dhLen, kemLen := c.CipherSuite.DHLen(), c.KEMFunc.PublicKeyLen()
+	sendsSHybrid := slices.Contains(preMessages(self), MessagePatternSHybrid)
+	peerSendsSKEM := false
+	for i, msg := range p.Messages {
+		if i%2 == self {
+			sendsSHybrid = sendsSHybrid || slices.Contains(msg, MessagePatternSHybrid)
+		} else {
+			peerSendsSKEM = peerSendsSKEM || slices.Contains(msg, MessagePatternSKEM)
+		}
+	}
+	if sendsSHybrid {
+		if len(c.StaticKEMKeypair.Public) == 0 {
+			return errors.New("noise: pattern has this side send shybrid but no StaticKEMKeypair configured")
+		}
+		if len(c.StaticKeypair.Public) != dhLen {
+			return fmt.Errorf("noise: shybrid needs a %d byte StaticKeypair.Public, got %d", dhLen, len(c.StaticKeypair.Public))
+		}
+		if len(c.StaticKEMKeypair.Public) != kemLen {
+			return fmt.Errorf("noise: shybrid needs a %d byte StaticKEMKeypair.Public, got %d", kemLen, len(c.StaticKEMKeypair.Public))
+		}
+	}
+	// Opening the peer's skem needs the private half.
+	if peerSendsSKEM && len(c.StaticKEMKeypair.Private) == 0 {
+		return errors.New("noise: the peer sends skem but StaticKEMKeypair has no private key")
+	}
+	if peerPreSHybrid {
+		if len(c.PeerStaticKEM) == 0 {
+			return errors.New("noise: peer's pre-messages contain shybrid but no PeerStaticKEM configured")
+		}
+		if len(c.PeerStatic) != dhLen || len(c.PeerStaticKEM) != kemLen {
+			return fmt.Errorf("noise: peer's shybrid pre-message needs a %d byte PeerStatic and a %d byte PeerStaticKEM, got %d and %d",
+				dhLen, kemLen, len(c.PeerStatic), len(c.PeerStaticKEM))
+		}
+	}
+	return nil
+}
+
+// mixEphemeral mixes one part (DH or KEM) of an e token's public key into the
+// handshake hash and, when a PSK will be used, into the chaining key.
+func (s *HandshakeState) mixEphemeral(pub []byte) {
+	s.ss.MixHash(pub)
+	if s.willPsk {
+		s.ss.MixKey(pub)
+	}
 }
 
 // WriteMessage appends a handshake message to out. The message will include the
@@ -387,7 +618,8 @@ func NewHandshakeState(c Config) (*HandshakeState, error) {
 // CipherStates will be returned, one is used for encryption of messages to the
 // remote peer, the other is used for decryption of messages from the remote
 // peer. It is an error to call this method out of sync with the handshake
-// pattern.
+// pattern. If WriteMessage returns an error, the HandshakeState should be
+// discarded — unlike ReadMessage, WriteMessage does not support rollback.
 func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState, *CipherState, error) {
 	if !s.shouldWrite {
 		return nil, nil, nil, errors.New("noise: unexpected call to WriteMessage should be ReadMessage")
@@ -402,22 +634,40 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 	var err error
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
-		case MessagePatternE:
+		case MessagePatternE, MessagePatternEHybrid:
 			e, err := s.ss.cs.GenerateKeypair(s.rng)
 			if err != nil {
 				return nil, nil, nil, err
 			}
 			s.e = e
 			out = append(out, s.e.Public...)
-			s.ss.MixHash(s.e.Public)
-			if s.willPsk {
-				s.ss.MixKey(s.e.Public)
+			s.mixEphemeral(s.e.Public)
+			if msg == MessagePatternEHybrid {
+				// ehybrid also sends an ephemeral KEM public key for the
+				// peer's later ekem to encapsulate to.
+				ke, err := s.kem.GenerateKeypair(s.rng)
+				if err != nil {
+					return nil, nil, nil, fmt.Errorf("noise: KEM GenerateKeypair: %w", err)
+				}
+				s.ke = ke
+				out = append(out, s.ke.Public...)
+				s.mixEphemeral(s.ke.Public)
 			}
-		case MessagePatternS:
+		case MessagePatternS, MessagePatternSHybrid:
 			if len(s.s.Public) == 0 {
 				return nil, nil, nil, errors.New("noise: invalid state, s.Public is nil")
 			}
-			out, err = s.ss.EncryptAndHash(out, s.s.Public)
+			// A single EncryptAndHash over the DH key and, for shybrid, the
+			// KEM key.
+			var ks []byte
+			if msg == MessagePatternSHybrid {
+				if ks = s.ks.Public; len(ks) == 0 {
+					return nil, nil, nil, errors.New("noise: invalid state, static public key is nil")
+				}
+			}
+			// The capped slice makes append copy rather than write into
+			// s.s.Public's spare capacity.
+			out, err = s.ss.EncryptAndHash(out, append(s.s.Public[:len(s.s.Public):len(s.s.Public)], ks...))
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -466,6 +716,29 @@ func (s *HandshakeState) WriteMessage(out, payload []byte) ([]byte, *CipherState
 				return nil, nil, nil, errors.New("noise: cannot send psk message without psk set")
 			}
 			s.ss.MixKeyAndHash(s.psk)
+		case MessagePatternEKEM:
+			// Writer encapsulates to the remote's KEM ephemeral public key
+			ct, ss, err := s.kem.Encapsulate(s.rke)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("noise: KEM Encapsulate (ekem): %w", err)
+			}
+			out = append(out, ct...)
+			s.ss.MixHash(ct)
+			s.ss.MixKey(ss)
+		case MessagePatternSKEM:
+			// Writer encapsulates to the remote's KEM static public key.
+			// Per PQNoise, skem ciphertext is EncryptAndHash'd (not cleartext)
+			// and the shared secret uses MixKeyAndHash for additional transcript
+			// binding, following the Clatter implementation.
+			ct, ss, err := s.kem.Encapsulate(s.rks)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("noise: KEM Encapsulate (skem): %w", err)
+			}
+			out, err = s.ss.EncryptAndHash(out, ct)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			s.ss.MixKeyAndHash(ss)
 		}
 	}
 	s.shouldWrite = false
@@ -514,43 +787,63 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	var err error
 	for _, msg := range s.messagePatterns[s.msgIdx] {
 		switch msg {
-		case MessagePatternE, MessagePatternS:
-			expected := s.ss.cs.DHLen()
-			if msg == MessagePatternS && s.ss.hasK {
+		case MessagePatternE, MessagePatternEHybrid:
+			// The DH key, then for ehybrid the KEM key.
+			dhLen, kemLen := s.ss.cs.DHLen(), 0
+			if msg == MessagePatternEHybrid {
+				kemLen = s.kem.PublicKeyLen()
+			}
+			if len(message) < dhLen+kemLen {
+				return nil, nil, nil, ErrShortMessage
+			}
+			if cap(s.re) < dhLen {
+				s.re = make([]byte, dhLen)
+			}
+			s.re = s.re[:dhLen]
+			copy(s.re, message)
+			s.mixEphemeral(s.re)
+			if kemLen > 0 {
+				s.rke = make([]byte, kemLen)
+				copy(s.rke, message[dhLen:])
+				s.mixEphemeral(s.rke)
+			}
+			message = message[dhLen+kemLen:]
+		case MessagePatternS, MessagePatternSHybrid:
+			// A single ciphertext over the DH key and, for shybrid, the KEM
+			// key.
+			dhLen, kemLen := s.ss.cs.DHLen(), 0
+			if msg == MessagePatternSHybrid {
+				kemLen = s.kem.PublicKeyLen()
+			}
+			expected := dhLen + kemLen
+			if s.ss.hasK {
 				expected += 16
 			}
 			if len(message) < expected {
 				return nil, nil, nil, ErrShortMessage
 			}
-			switch msg {
-			case MessagePatternE:
-				if cap(s.re) < s.ss.cs.DHLen() {
-					s.re = make([]byte, s.ss.cs.DHLen())
-				}
-				s.re = s.re[:s.ss.cs.DHLen()]
-				copy(s.re, message)
-				s.ss.MixHash(s.re)
-				if s.willPsk {
-					s.ss.MixKey(s.re)
-				}
-			case MessagePatternS:
-				if len(s.rs) > 0 {
-					return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
-				}
-				s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
-				rsSet = true
+			if len(s.rs) > 0 {
+				return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
 			}
+			s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
 			if err != nil {
 				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-				}
+				s.rs = nil
 				return nil, nil, nil, err
 			}
+			if msg == MessagePatternSHybrid {
+				s.rs, s.rks = s.rs[:dhLen:dhLen], s.rs[dhLen:]
+			}
+			rsSet = true
 			message = message[expected:]
 		case MessagePatternDHEE:
 			dh, err := s.ss.cs.DH(s.e.Private, s.re)
 			if err != nil {
+				s.ss.Rollback()
+				if rsSet {
+					s.rs = nil
+					s.rks = nil
+				}
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
@@ -558,12 +851,22 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if s.initiator {
 				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
 				if err != nil {
+					s.ss.Rollback()
+					if rsSet {
+						s.rs = nil
+						s.rks = nil
+					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
 				dh, err := s.ss.cs.DH(s.s.Private, s.re)
 				if err != nil {
+					s.ss.Rollback()
+					if rsSet {
+						s.rs = nil
+						s.rks = nil
+					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
@@ -572,12 +875,22 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if s.initiator {
 				dh, err := s.ss.cs.DH(s.s.Private, s.re)
 				if err != nil {
+					s.ss.Rollback()
+					if rsSet {
+						s.rs = nil
+						s.rks = nil
+					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
 				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
 				if err != nil {
+					s.ss.Rollback()
+					if rsSet {
+						s.rs = nil
+						s.rks = nil
+					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
@@ -585,11 +898,67 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		case MessagePatternDHSS:
 			dh, err := s.ss.cs.DH(s.s.Private, s.rs)
 			if err != nil {
+				s.ss.Rollback()
+				if rsSet {
+					s.rs = nil
+					s.rks = nil
+				}
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
 		case MessagePatternPSK:
 			s.ss.MixKeyAndHash(s.psk)
+		case MessagePatternEKEM:
+			// Reader decapsulates using local KEM ephemeral private key
+			expected := s.kem.CiphertextLen()
+			if len(message) < expected {
+				return nil, nil, nil, ErrShortMessage
+			}
+			ss, err := s.kem.Decapsulate(s.ke.Private, message[:expected])
+			if err != nil {
+				s.ss.Rollback()
+				if rsSet {
+					s.rs = nil
+					s.rks = nil
+				}
+				return nil, nil, nil, fmt.Errorf("noise: KEM Decapsulate (ekem): %w", err)
+			}
+			s.ss.MixHash(message[:expected])
+			s.ss.MixKey(ss)
+			message = message[expected:]
+		case MessagePatternSKEM:
+			// Reader decapsulates using local KEM static private key.
+			// Per PQNoise, skem ciphertext is DecryptAndHash'd (not cleartext)
+			// and the shared secret uses MixKeyAndHash for additional transcript
+			// binding, following the Clatter implementation.
+			expected := s.kem.CiphertextLen()
+			if s.ss.hasK {
+				expected += 16
+			}
+			if len(message) < expected {
+				return nil, nil, nil, ErrShortMessage
+			}
+			var ct []byte
+			ct, err = s.ss.DecryptAndHash(ct, message[:expected])
+			if err != nil {
+				s.ss.Rollback()
+				if rsSet {
+					s.rs = nil
+					s.rks = nil
+				}
+				return nil, nil, nil, err
+			}
+			ss, err := s.kem.Decapsulate(s.ks.Private, ct)
+			if err != nil {
+				s.ss.Rollback()
+				if rsSet {
+					s.rs = nil
+					s.rks = nil
+				}
+				return nil, nil, nil, fmt.Errorf("noise: KEM Decapsulate (skem): %w", err)
+			}
+			s.ss.MixKeyAndHash(ss)
+			message = message[expected:]
 		}
 	}
 	out, err = s.ss.DecryptAndHash(out, message)
@@ -597,6 +966,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		s.ss.Rollback()
 		if rsSet {
 			s.rs = nil
+			s.rks = nil
 		}
 		return nil, nil, nil, err
 	}
@@ -618,11 +988,26 @@ func (s *HandshakeState) ChannelBinding() []byte {
 	return s.ss.h
 }
 
-// PeerStatic returns the static key provided by the remote peer during
-// a handshake. It is an error to call this method if a handshake message
-// containing a static key has not been read.
+// PeerStatic returns the static public key provided by the remote peer during
+// a handshake. If the peer's static key is a hybrid one (shybrid), this returns
+// the DH public key followed by the KEM public key. Callers that check the key
+// against a certificate or allowlist must check all of it: a KEM half the
+// caller doesn't vouch for lets whoever holds its private key read the session.
+//
+// In a hybrid handshake the peer's KEM key is proven only once the peer sends
+// something encrypted under a secret sealed to it with skem. In IXhybrid that
+// means the initiator has the responder's KEM key confirmed only when the
+// first transport message from the responder decrypts, not when the handshake
+// completes. Until then, an attacker who broke the responder's DH key can send
+// a msg 2 that the initiator accepts, though it cannot read anything after it.
 func (s *HandshakeState) PeerStatic() []byte {
-	return s.rs
+	if len(s.rks) == 0 {
+		return s.rs
+	}
+	composite := make([]byte, 0, len(s.rs)+len(s.rks))
+	composite = append(composite, s.rs...)
+	composite = append(composite, s.rks...)
+	return composite
 }
 
 // MessageIndex returns the current handshake message id
@@ -632,13 +1017,14 @@ func (s *HandshakeState) MessageIndex() int {
 
 // PeerEphemeral returns the ephemeral key provided by the remote peer during
 // a handshake. It is an error to call this method if a handshake message
-// containing a static key has not been read.
+// containing a static key has not been read. For an ehybrid this is only the
+// DH key; unlike PeerStatic, the KEM half is not included.
 func (s *HandshakeState) PeerEphemeral() []byte {
 	return s.re
 }
 
 // LocalEphemeral returns the local ephemeral key pair generated during
-// a handshake.
+// a handshake. For an ehybrid this is only the DH key pair.
 func (s *HandshakeState) LocalEphemeral() DHKey {
 	return s.e
 }

@@ -3,10 +3,12 @@ package noise
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
+	"fmt"
 	"hash"
 	"io"
 
@@ -79,6 +81,40 @@ type CipherSuite interface {
 	Name() []byte
 }
 
+// A KEMKey is a keypair for a Key Encapsulation Mechanism.
+type KEMKey struct {
+	Private []byte
+	Public  []byte
+}
+
+// A KEMFunc implements a Key Encapsulation Mechanism for post-quantum
+// handshakes. In hybrid patterns, KEM shared secrets are mixed into the
+// chaining key via MixKey alongside DH shared secrets — an attacker must
+// break both to compromise the session.
+type KEMFunc interface {
+	// GenerateKeypair generates a new KEM keypair. The random parameter is
+	// accepted for interface consistency with DHFunc but may be ignored by
+	// implementations that use internal entropy (e.g., Go's crypto/mlkem).
+	GenerateKeypair(random io.Reader) (KEMKey, error)
+
+	// Encapsulate generates a shared secret and ciphertext using the provided
+	// public key. The ciphertext is sent to the holder of the private key.
+	Encapsulate(pubkey []byte) (ciphertext, sharedSecret []byte, err error)
+
+	// Decapsulate recovers the shared secret from the ciphertext using the
+	// provided private key.
+	Decapsulate(privkey, ciphertext []byte) (sharedSecret []byte, err error)
+
+	// PublicKeyLen returns the length of a KEM public key in bytes.
+	PublicKeyLen() int
+
+	// CiphertextLen returns the length of a KEM ciphertext in bytes.
+	CiphertextLen() int
+
+	// KEMName returns the name of the KEM algorithm.
+	KEMName() string
+}
+
 // NewCipherSuite returns a CipherSuite constructed from the specified
 // primitives.
 func NewCipherSuite(dh DHFunc, c CipherFunc, h HashFunc) CipherSuite {
@@ -125,6 +161,50 @@ func (dh25519) DH(privkey, pubkey []byte) ([]byte, error) {
 
 func (dh25519) DHLen() int     { return 32 }
 func (dh25519) DHName() string { return "25519" }
+
+// KEMMLKEM768 is the ML-KEM-768 key encapsulation mechanism (FIPS 203).
+var KEMMLKEM768 KEMFunc = kemMLKEM768{}
+
+type kemMLKEM768 struct{}
+
+func (kemMLKEM768) GenerateKeypair(_ io.Reader) (KEMKey, error) {
+	// The random parameter is ignored because Go's crypto/mlkem does not accept
+	// a custom entropy source — mlkem.GenerateKey768() always reads from
+	// crypto/rand.Reader internally.
+	dk, err := mlkem.GenerateKey768()
+	if err != nil {
+		return KEMKey{}, fmt.Errorf("mlkem768: GenerateKey: %w", err)
+	}
+	return KEMKey{
+		Private: dk.Bytes(),
+		Public:  dk.EncapsulationKey().Bytes(),
+	}, nil
+}
+
+func (kemMLKEM768) Encapsulate(pubkey []byte) (ciphertext, sharedSecret []byte, err error) {
+	ek, err := mlkem.NewEncapsulationKey768(pubkey)
+	if err != nil {
+		return nil, nil, fmt.Errorf("mlkem768: NewEncapsulationKey: %w", err)
+	}
+	ss, ct := ek.Encapsulate()
+	return ct, ss, nil
+}
+
+func (kemMLKEM768) Decapsulate(privkey, ciphertext []byte) (sharedSecret []byte, err error) {
+	dk, err := mlkem.NewDecapsulationKey768(privkey)
+	if err != nil {
+		return nil, fmt.Errorf("mlkem768: NewDecapsulationKey: %w", err)
+	}
+	ss, err := dk.Decapsulate(ciphertext)
+	if err != nil {
+		return nil, fmt.Errorf("mlkem768: Decapsulate: %w", err)
+	}
+	return ss, nil
+}
+
+func (kemMLKEM768) PublicKeyLen() int  { return mlkem.EncapsulationKeySize768 }
+func (kemMLKEM768) CiphertextLen() int { return mlkem.CiphertextSize768 }
+func (kemMLKEM768) KEMName() string    { return "MLKEM768" }
 
 type cipherFn struct {
 	fn   func([32]byte) Cipher
