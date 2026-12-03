@@ -594,6 +594,208 @@ func (NoiseSuite) TestHandshakeRollback_rs(c *C) {
 	c.Assert(msg, DeepEquals, expected)
 }
 
+// TestHandshakeRetryAfterReject delivers a corrupted copy of one XX message,
+// then the genuine one, which must complete the handshake. Each corruption is
+// rejected after the reader has already processed part of the message: a
+// message 2 cut short after e and ee, a message 2 whose e is the all-zero
+// point that fails ee, and a message 3 whose payload is flipped after s and se
+// succeeded.
+func (NoiseSuite) TestHandshakeRetryAfterReject(c *C) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	dh := cs.DHLen()
+	for _, tc := range []struct {
+		name    string
+		msg     int // index of the corrupted message
+		corrupt func([]byte) []byte
+	}{
+		{"msg 2 cut after e", 1, func(m []byte) []byte { return append([]byte{}, m[:dh]...) }},
+		{"msg 2 zero e", 1, func(m []byte) []byte {
+			m = append([]byte{}, m...)
+			copy(m, make([]byte, dh))
+			return m
+		}},
+		{"msg 3 payload flipped", 2, func(m []byte) []byte {
+			m = append([]byte{}, m...)
+			m[dh+16+1] ^= 1
+			return m
+		}},
+	} {
+		rngI, rngR := new(RandomInc), new(RandomInc)
+		*rngR = 1
+		staticI, _ := cs.GenerateKeypair(rngI)
+		staticR, _ := cs.GenerateKeypair(rngR)
+		hsI, _ := NewHandshakeState(Config{CipherSuite: cs, Random: rngI, Pattern: HandshakeXX, Initiator: true, StaticKeypair: staticI})
+		hsR, _ := NewHandshakeState(Config{CipherSuite: cs, Random: rngR, Pattern: HandshakeXX, StaticKeypair: staticR})
+
+		var csW, csR *CipherState
+		for i := range HandshakeXX.Messages {
+			w, r := hsI, hsR
+			if i%2 == 1 {
+				w, r = hsR, hsI
+			}
+			payload := []byte("payload " + string(rune('1'+i)))
+			msg, cw, _, err := w.WriteMessage(nil, payload)
+			c.Assert(err, IsNil, Commentf("%s: WriteMessage %d", tc.name, i))
+			if i == tc.msg {
+				h := append([]byte{}, r.ChannelBinding()...)
+				_, _, _, err = r.ReadMessage(nil, tc.corrupt(msg))
+				c.Assert(err, NotNil, Commentf("%s: corrupted message accepted", tc.name))
+				c.Assert(r.ChannelBinding(), DeepEquals, h, Commentf("%s: handshake hash changed by a rejected message", tc.name))
+			}
+			res, cr, _, err := r.ReadMessage(nil, msg)
+			c.Assert(err, IsNil, Commentf("%s: genuine message %d", tc.name, i))
+			c.Assert(res, DeepEquals, payload, Commentf("%s", tc.name))
+			csW, csR = cw, cr
+		}
+		ct, err := csW.Encrypt(nil, nil, []byte("transport"))
+		c.Assert(err, IsNil)
+		_, err = csR.Decrypt(nil, nil, ct)
+		c.Assert(err, IsNil, Commentf("%s: transport keys differ", tc.name))
+	}
+}
+
+// TestHandshakeFallbackAfterRejectedIK covers Noise Pipes: a responder that
+// cannot read an IK message, because the initiator used a stale static key,
+// takes the initiator's ephemeral from PeerEphemeral and completes
+// HandshakeXXfallback with it. It pins that ReadMessage's rollback leaves re
+// alone.
+func (NoiseSuite) TestHandshakeFallbackAfterRejectedIK(c *C) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	rngI, rngR := new(RandomInc), new(RandomInc)
+	*rngR = 1
+	staticI, _ := cs.GenerateKeypair(rngI)
+	staticR, _ := cs.GenerateKeypair(rngR)
+	stale, _ := cs.GenerateKeypair(rngR)
+
+	hsI, _ := NewHandshakeState(Config{CipherSuite: cs, Random: rngI, Pattern: HandshakeIK, Initiator: true, StaticKeypair: staticI, PeerStatic: stale.Public})
+	hsR, _ := NewHandshakeState(Config{CipherSuite: cs, Random: rngR, Pattern: HandshakeIK, StaticKeypair: staticR})
+	msg, _, _, err := hsI.WriteMessage(nil, nil)
+	c.Assert(err, IsNil)
+	_, _, _, err = hsR.ReadMessage(nil, msg)
+	c.Assert(err, NotNil)
+	c.Assert(hsR.PeerEphemeral(), DeepEquals, msg[:cs.DHLen()])
+
+	// The IK responder starts XXfallback as its initiator, with the IK
+	// initiator's ephemeral as the responder pre-message.
+	fbR, _ := NewHandshakeState(Config{CipherSuite: cs, Random: rngR, Pattern: HandshakeXXfallback, Initiator: true, StaticKeypair: staticR, PeerEphemeral: hsR.PeerEphemeral()})
+	fbI, _ := NewHandshakeState(Config{CipherSuite: cs, Random: rngI, Pattern: HandshakeXXfallback, StaticKeypair: staticI, EphemeralKeypair: hsI.e})
+	msg, _, _, err = fbR.WriteMessage(nil, nil)
+	c.Assert(err, IsNil)
+	_, _, _, err = fbI.ReadMessage(nil, msg)
+	c.Assert(err, IsNil)
+	msg, csI, _, err := fbI.WriteMessage(nil, nil)
+	c.Assert(err, IsNil)
+	_, csR, _, err := fbR.ReadMessage(nil, msg)
+	c.Assert(err, IsNil)
+	ct, err := csR.Encrypt(nil, nil, []byte("transport"))
+	c.Assert(err, IsNil)
+	_, err = csI.Decrypt(nil, nil, ct)
+	c.Assert(err, IsNil)
+}
+
+// TestReadMessageRejectAllocs pins that saving and restoring the handshake
+// state reuses its buffers: rejecting a message too short for its first token
+// does not allocate after the first call. Rejections after DH or decryption
+// still allocate in those primitives.
+func (NoiseSuite) TestReadMessageRejectAllocs(c *C) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	hs, _ := NewHandshakeState(Config{CipherSuite: cs, Pattern: HandshakeNN})
+	_, _, _, err := hs.ReadMessage(nil, nil)
+	c.Assert(err, Equals, ErrShortMessage)
+	allocs := testing.AllocsPerRun(100, func() { _, _, _, _ = hs.ReadMessage(nil, nil) })
+	c.Assert(allocs, Equals, float64(0))
+}
+
+// retryAfterReject runs cfgI and cfgR to completion, delivering corrupt(msg)
+// before message k and then the genuine message, and checks that the
+// rejected copy changed nothing and the handshake still completes.
+func retryAfterReject(c *C, name string, cfgI, cfgR Config, k int, corrupt func([]byte) []byte) {
+	hsI, err := NewHandshakeState(cfgI)
+	c.Assert(err, IsNil, Commentf("%s", name))
+	hsR, err := NewHandshakeState(cfgR)
+	c.Assert(err, IsNil, Commentf("%s", name))
+	var csW, csR *CipherState
+	for i := range cfgI.Pattern.Messages {
+		w, r := hsI, hsR
+		if i%2 == 1 {
+			w, r = hsR, hsI
+		}
+		payload := []byte("payload " + string(rune('1'+i)))
+		msg, cw, _, err := w.WriteMessage(nil, payload)
+		c.Assert(err, IsNil, Commentf("%s: WriteMessage %d", name, i))
+		if i == k {
+			h := append([]byte{}, r.ChannelBinding()...)
+			key, n, hasK := r.ss.k, r.ss.n, r.ss.hasK
+			_, _, _, err = r.ReadMessage(nil, corrupt(msg))
+			c.Assert(err, NotNil, Commentf("%s: corrupted message %d accepted", name, i))
+			c.Assert(r.ChannelBinding(), DeepEquals, h, Commentf("%s: handshake hash changed by a rejected message", name))
+			// The genuine message may rekey before it uses the cipher, so
+			// check the cipher state here rather than relying on the retry.
+			c.Assert(r.ss.k, Equals, key, Commentf("%s: cipher key changed by a rejected message", name))
+			c.Assert(r.ss.n, Equals, n, Commentf("%s: nonce changed by a rejected message", name))
+			c.Assert(r.ss.hasK, Equals, hasK, Commentf("%s: hasK changed by a rejected message", name))
+		}
+		res, cr, _, err := r.ReadMessage(nil, msg)
+		c.Assert(err, IsNil, Commentf("%s: genuine message %d", name, i))
+		c.Assert(res, DeepEquals, payload, Commentf("%s", name))
+		csW, csR = cw, cr
+	}
+	ct, err := csW.Encrypt(nil, nil, []byte("transport"))
+	c.Assert(err, IsNil)
+	_, err = csR.Decrypt(nil, nil, ct)
+	c.Assert(err, IsNil, Commentf("%s: transport keys differ", name))
+}
+
+func flipLastByte(m []byte) []byte {
+	m = append([]byte{}, m...)
+	m[len(m)-1] ^= 1
+	return m
+}
+
+// TestHandshakeRetryAfterRejectPSK covers PSK patterns, where an e token and
+// the psk token re-key the cipher before the payload: XX with the PSK mixed
+// in at messages 0 and 2, each message's last byte flipped in turn.
+func (NoiseSuite) TestHandshakeRetryAfterRejectPSK(c *C) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	psk := make([]byte, 32)
+	for _, place := range []int{0, 2} {
+		for k := range HandshakeXX.Messages {
+			rngI, rngR := new(RandomInc), new(RandomInc)
+			*rngR = 1
+			staticI, _ := cs.GenerateKeypair(rngI)
+			staticR, _ := cs.GenerateKeypair(rngR)
+			cfg := func(initiator bool, static DHKey, rng *RandomInc) Config {
+				return Config{CipherSuite: cs, Random: rng, Pattern: HandshakeXX, Initiator: initiator,
+					StaticKeypair: static, PresharedKey: psk, PresharedKeyPlacement: place}
+			}
+			name := "XXpsk" + string(rune('0'+place)) + " msg " + string(rune('1'+k))
+			retryAfterReject(c, name, cfg(true, staticI, rngI), cfg(false, staticR, rngR), k, flipLastByte)
+		}
+	}
+}
+
+// TestHandshakeRetryAfterRejectHasK covers a message that sends a static key
+// before its first DH: s goes in the clear, ee keys the cipher, and a flipped
+// payload is rejected after that. The retry must read s in the clear again,
+// which needs hasK restored along with the cipher.
+func (NoiseSuite) TestHandshakeRetryAfterRejectHasK(c *C) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	pattern := HandshakePattern{
+		Name: "Ntest",
+		Messages: [][]MessagePattern{
+			{MessagePatternE},
+			{MessagePatternE, MessagePatternS, MessagePatternDHEE},
+		},
+	}
+	rngI, rngR := new(RandomInc), new(RandomInc)
+	*rngR = 1
+	staticR, _ := cs.GenerateKeypair(rngR)
+	retryAfterReject(c, "s before the first DH",
+		Config{CipherSuite: cs, Random: rngI, Pattern: pattern, Initiator: true},
+		Config{CipherSuite: cs, Random: rngR, Pattern: pattern, StaticKeypair: staticR},
+		1, flipLastByte)
+}
+
 func (NoiseSuite) TestSetNonce(c *C) {
 	cs := NewCipherSuite(DH25519, CipherAESGCM, HashSHA512)
 	rngI := new(RandomInc)

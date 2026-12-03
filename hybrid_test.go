@@ -943,3 +943,100 @@ func TestMLKEM768InvalidInputs(t *testing.T) {
 		t.Fatal("Corrupted ciphertext should produce different shared secret")
 	}
 }
+
+// TestHybridRetryAfterReject delivers a corrupted copy of one hybrid handshake
+// message, then the genuine one, which must complete the handshake. Each case
+// rejects the message after the reader has already mixed part of it: a KEM
+// token, a decrypted skem or shybrid, or a DH. Right after the rejection it
+// also checks the state a retry would overwrite anyway, such as rke and rks.
+func TestHybridRetryAfterReject(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	dh, pk, ct, _ := hybridLens(cs, KEMMLKEM768)
+	truncate := func(n int) func([]byte) []byte { return func(m []byte) []byte { return bytes.Clone(m[:n]) } }
+	flip := func(i int) func([]byte) []byte {
+		return func(m []byte) []byte { m = bytes.Clone(m); m[i] ^= 1; return m }
+	}
+	flipLast := func(m []byte) []byte { return flip(len(m) - 1)(m) }
+	zero := func(from, n int) func([]byte) []byte {
+		return func(m []byte) []byte { m = bytes.Clone(m); clear(m[from : from+n]); return m }
+	}
+	// IXhybrid message 2 is ekem, skem, e, ee, se, shybrid, es, payload.
+	ixSkem, ixE := ct, ct+ct+tagLen
+	ixS := ixE + dh
+	for _, tc := range []struct {
+		name    string
+		pattern HandshakePattern
+		msg     int // index of the corrupted message
+		corrupt func([]byte) []byte
+	}{
+		{"IXhybrid msg 1 cut after ehybrid", HandshakeHybridIX, 0, truncate(dh + pk)},
+		{"IXhybrid msg 2 cut after ekem", HandshakeHybridIX, 1, truncate(ixSkem)},
+		{"IXhybrid msg 2 ekem flipped", HandshakeHybridIX, 1, flip(1)},
+		{"IXhybrid msg 2 cut after skem", HandshakeHybridIX, 1, truncate(ixE)},
+		{"IXhybrid msg 2 zero e", HandshakeHybridIX, 1, zero(ixE, dh)},
+		{"IXhybrid msg 2 shybrid flipped", HandshakeHybridIX, 1, flip(ixS + 1)},
+		{"IXhybrid msg 2 payload flipped", HandshakeHybridIX, 1, flipLast},
+		{"IXhybrid msg 3 skem flipped", HandshakeHybridIX, 2, flip(1)},
+		{"IXhybrid msg 3 payload flipped", HandshakeHybridIX, 2, flipLast},
+		{"XXhybrid msg 3 shybrid flipped", HandshakeHybridXX, 2, flip(ct + tagLen + 2)},
+		{"XXhybrid msg 3 payload flipped", HandshakeHybridXX, 2, flipLast},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := func(initiator bool) Config {
+				c := Config{CipherSuite: cs, Pattern: tc.pattern, Initiator: initiator, KEMFunc: KEMMLKEM768}
+				c.StaticKeypair, c.StaticKEMKeypair = newHybridKeypair(t, cs, KEMMLKEM768)
+				return c
+			}
+			hsI, err := NewHandshakeState(cfg(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			hsR, err := NewHandshakeState(cfg(false))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var csW, csR *CipherState
+			for i := range tc.pattern.Messages {
+				w, r := hsI, hsR
+				if i%2 == 1 {
+					w, r = hsR, hsI
+				}
+				msg, cw, _, err := w.WriteMessage(nil, handshakePayload(i))
+				if err != nil {
+					t.Fatalf("WriteMessage %d: %v", i, err)
+				}
+				if i == tc.msg {
+					h := bytes.Clone(r.ChannelBinding())
+					key, n, hasK := r.ss.k, r.ss.n, r.ss.hasK
+					rs, rke, rks := bytes.Clone(r.rs), bytes.Clone(r.rke), bytes.Clone(r.rks)
+					if _, _, _, err := r.ReadMessage(nil, tc.corrupt(msg)); err == nil {
+						t.Fatalf("corrupted message %d accepted", i)
+					}
+					switch {
+					case !bytes.Equal(r.ChannelBinding(), h):
+						t.Fatal("handshake hash changed by a rejected message")
+					case r.ss.k != key || r.ss.n != n || r.ss.hasK != hasK:
+						t.Fatal("cipher state changed by a rejected message")
+					case !bytes.Equal(r.rs, rs) || !bytes.Equal(r.rke, rke) || !bytes.Equal(r.rks, rks):
+						t.Fatal("peer keys changed by a rejected message")
+					}
+				}
+				out, cr, _, err := r.ReadMessage(nil, msg)
+				if err != nil {
+					t.Fatalf("ReadMessage %d: %v", i, err)
+				}
+				if !bytes.Equal(out, handshakePayload(i)) {
+					t.Fatalf("payload %d mismatch", i)
+				}
+				csW, csR = cw, cr
+			}
+			ct, err := csW.Encrypt(nil, nil, []byte("transport"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := csR.Decrypt(nil, nil, ct); err != nil {
+				t.Fatal("transport keys differ:", err)
+			}
+		})
+	}
+}
