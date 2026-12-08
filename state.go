@@ -125,8 +125,10 @@ type symmetricState struct {
 	ck   []byte
 	h    []byte
 
-	prevCK []byte
-	prevH  []byte
+	prevCS   CipherState
+	prevHasK bool
+	prevCK   []byte
+	prevH    []byte
 }
 
 func (s *symmetricState) InitializeSymmetric(handshakeName []byte) {
@@ -206,6 +208,9 @@ func (s *symmetricState) Split() (*CipherState, *CipherState) {
 }
 
 func (s *symmetricState) Checkpoint() {
+	s.prevCS = s.CipherState
+	s.prevHasK = s.hasK
+
 	if len(s.ck) > cap(s.prevCK) {
 		s.prevCK = make([]byte, len(s.ck))
 	}
@@ -220,6 +225,8 @@ func (s *symmetricState) Checkpoint() {
 }
 
 func (s *symmetricState) Rollback() {
+	s.CipherState = s.prevCS
+	s.hasK = s.prevHasK
 	s.ck = s.ck[:len(s.prevCK)]
 	copy(s.ck, s.prevCK)
 	s.h = s.h[:len(s.prevH)]
@@ -781,8 +788,18 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
 
-	rsSet := false
+	prevRS, prevRKS := s.rs, s.rks
+	prevRE, prevRKE := s.re, s.rke
 	s.ss.Checkpoint()
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		s.ss.Rollback()
+		s.rs, s.rks = prevRS, prevRKS
+		s.re, s.rke = prevRE, prevRKE
+	}()
 
 	var err error
 	for _, msg := range s.messagePatterns[s.msgIdx] {
@@ -796,10 +813,7 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if len(message) < dhLen+kemLen {
 				return nil, nil, nil, ErrShortMessage
 			}
-			if cap(s.re) < dhLen {
-				s.re = make([]byte, dhLen)
-			}
-			s.re = s.re[:dhLen]
+			s.re = make([]byte, dhLen)
 			copy(s.re, message)
 			s.mixEphemeral(s.re)
 			if kemLen > 0 {
@@ -825,25 +839,17 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if len(s.rs) > 0 {
 				return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
 			}
-			s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
+			s.rs, err = s.ss.DecryptAndHash(nil, message[:expected])
 			if err != nil {
-				s.ss.Rollback()
-				s.rs = nil
 				return nil, nil, nil, err
 			}
 			if msg == MessagePatternSHybrid {
 				s.rs, s.rks = s.rs[:dhLen:dhLen], s.rs[dhLen:]
 			}
-			rsSet = true
 			message = message[expected:]
 		case MessagePatternDHEE:
 			dh, err := s.ss.cs.DH(s.e.Private, s.re)
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
@@ -851,22 +857,12 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if s.initiator {
 				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
 				dh, err := s.ss.cs.DH(s.s.Private, s.re)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
@@ -875,22 +871,12 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if s.initiator {
 				dh, err := s.ss.cs.DH(s.s.Private, s.re)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
 			} else {
 				dh, err := s.ss.cs.DH(s.e.Private, s.rs)
 				if err != nil {
-					s.ss.Rollback()
-					if rsSet {
-						s.rs = nil
-						s.rks = nil
-					}
 					return nil, nil, nil, err
 				}
 				s.ss.MixKey(dh)
@@ -898,11 +884,6 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		case MessagePatternDHSS:
 			dh, err := s.ss.cs.DH(s.s.Private, s.rs)
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, err
 			}
 			s.ss.MixKey(dh)
@@ -916,11 +897,6 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			}
 			ss, err := s.kem.Decapsulate(s.ke.Private, message[:expected])
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, fmt.Errorf("noise: KEM Decapsulate (ekem): %w", err)
 			}
 			s.ss.MixHash(message[:expected])
@@ -941,20 +917,10 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			var ct []byte
 			ct, err = s.ss.DecryptAndHash(ct, message[:expected])
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, err
 			}
 			ss, err := s.kem.Decapsulate(s.ks.Private, ct)
 			if err != nil {
-				s.ss.Rollback()
-				if rsSet {
-					s.rs = nil
-					s.rks = nil
-				}
 				return nil, nil, nil, fmt.Errorf("noise: KEM Decapsulate (skem): %w", err)
 			}
 			s.ss.MixKeyAndHash(ss)
@@ -963,13 +929,9 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 	}
 	out, err = s.ss.DecryptAndHash(out, message)
 	if err != nil {
-		s.ss.Rollback()
-		if rsSet {
-			s.rs = nil
-			s.rks = nil
-		}
 		return nil, nil, nil, err
 	}
+	committed = true
 	s.shouldWrite = true
 	s.msgIdx++
 
