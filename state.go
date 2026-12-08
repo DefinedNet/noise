@@ -788,10 +788,8 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 		return nil, nil, nil, errors.New("noise: no handshake messages left")
 	}
 
-	rsSet := false
-	reSet := false
-	prevRE := s.re
-	prevRKE := s.rke
+	prevRS, prevRKS := s.rs, s.rks
+	prevRE, prevRKE := s.re, s.rke
 	s.ss.Checkpoint()
 	committed := false
 	defer func() {
@@ -799,14 +797,8 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			return
 		}
 		s.ss.Rollback()
-		if rsSet {
-			s.rs = nil
-			s.rks = nil
-		}
-		if reSet {
-			s.re = prevRE
-			s.rke = prevRKE
-		}
+		s.rs, s.rks = prevRS, prevRKS
+		s.re, s.rke = prevRE, prevRKE
 	}()
 
 	var err error
@@ -821,12 +813,8 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if len(message) < dhLen+kemLen {
 				return nil, nil, nil, ErrShortMessage
 			}
-			if len(s.re) > 0 || cap(s.re) < dhLen {
-				s.re = make([]byte, dhLen)
-			}
-			s.re = s.re[:dhLen]
+			s.re = make([]byte, dhLen)
 			copy(s.re, message)
-			reSet = true
 			s.mixEphemeral(s.re)
 			if kemLen > 0 {
 				s.rke = make([]byte, kemLen)
@@ -851,15 +839,13 @@ func (s *HandshakeState) ReadMessage(out, message []byte) ([]byte, *CipherState,
 			if len(s.rs) > 0 {
 				return nil, nil, nil, errors.New("noise: invalid state, rs is not nil")
 			}
-			s.rs, err = s.ss.DecryptAndHash(s.rs[:0], message[:expected])
+			s.rs, err = s.ss.DecryptAndHash(nil, message[:expected])
 			if err != nil {
-				s.rs = nil
 				return nil, nil, nil, err
 			}
 			if msg == MessagePatternSHybrid {
 				s.rs, s.rks = s.rs[:dhLen:dhLen], s.rs[dhLen:]
 			}
-			rsSet = true
 			message = message[expected:]
 		case MessagePatternDHEE:
 			dh, err := s.ss.cs.DH(s.e.Private, s.re)

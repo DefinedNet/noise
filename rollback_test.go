@@ -77,6 +77,9 @@ func TestReadMessageRollback_HybridIX(t *testing.T) {
 		if len(hsR.PeerEphemeral()) != 0 {
 			t.Fatalf("PeerEphemeral not rolled back: len=%d", len(hsR.PeerEphemeral()))
 		}
+		if len(hsR.rke) != 0 {
+			t.Fatalf("rke not rolled back: len=%d", len(hsR.rke))
+		}
 
 		if _, _, _, err := hsR.ReadMessage(nil, msg1); err != nil {
 			t.Fatalf("real msg1 failed after rollback: %v", err)
@@ -113,16 +116,38 @@ func TestReadMessageRollback_HybridIX(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Flip a byte in ekem (ML-KEM implicit rejection sets hasK=true with a
+		// pseudorandom key, then skem fails authentication).
+		badEkem := append([]byte(nil), msg2...)
+		badEkem[0] ^= 0xff
+		if _, _, _, err := hsI.ReadMessage(nil, badEkem); err == nil {
+			t.Fatal("expected error for corrupted ekem in msg2")
+		}
+
 		// Flip a byte in skem so ekem succeeds (setting hasK=true and k/c) and skem fails.
-		bad := append([]byte(nil), msg2...)
-		bad[ctLen+5] ^= 0xff
-		if _, _, _, err := hsI.ReadMessage(nil, bad); err == nil {
-			t.Fatal("expected error for corrupted msg2")
+		badSkem := append([]byte(nil), msg2...)
+		badSkem[ctLen+5] ^= 0xff
+		if _, _, _, err := hsI.ReadMessage(nil, badSkem); err == nil {
+			t.Fatal("expected error for corrupted skem in msg2")
 		}
 
 		// Also try a truncated msg2 right after ekem.
 		if _, _, _, err := hsI.ReadMessage(nil, msg2[:ctLen+1]); err == nil {
 			t.Fatal("expected error for truncated msg2")
+		}
+
+		// Flip a byte in the trailing payload tag so ekem, skem, e, ee, se,
+		// shybrid (setting rs/rks), and es all succeed before payload fails.
+		badPayload := append([]byte(nil), msg2...)
+		badPayload[len(badPayload)-1] ^= 0x01
+		if _, _, _, err := hsI.ReadMessage(nil, badPayload); err == nil {
+			t.Fatal("expected error for corrupted payload tag in msg2")
+		}
+		if len(hsI.PeerStatic()) != 0 || len(hsI.rs) != 0 || len(hsI.rks) != 0 {
+			t.Fatalf("PeerStatic not rolled back: rs=%d rks=%d", len(hsI.rs), len(hsI.rks))
+		}
+		if len(hsI.PeerEphemeral()) != 0 {
+			t.Fatalf("PeerEphemeral not rolled back: len=%d", len(hsI.PeerEphemeral()))
 		}
 
 		if _, _, _, err := hsI.ReadMessage(nil, msg2); err != nil {
@@ -254,6 +279,73 @@ func TestReadMessageRollback_ClassicalIX(t *testing.T) {
 	_, cs1i, cs2i, err := hsI.ReadMessage(nil, msg2)
 	if err != nil {
 		t.Fatalf("real msg2 failed after rollback: %v", err)
+	}
+	assertTransportWorks(t, cs1i, cs2i, cs1r, cs2r)
+}
+
+func TestReadMessageRollback_PreservesPreExistingRE(t *testing.T) {
+	cs := NewCipherSuite(DH25519, CipherChaChaPoly, HashSHA256)
+	preE, err := cs.GenerateKeypair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dhI, err := cs.GenerateKeypair(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pattern := HandshakePattern{
+		Name:                 "TestPreE",
+		InitiatorPreMessages: []MessagePattern{MessagePatternE},
+		Messages: [][]MessagePattern{
+			{MessagePatternE, MessagePatternS},
+		},
+	}
+
+	hsI, err := NewHandshakeState(Config{
+		CipherSuite:      cs,
+		Pattern:          pattern,
+		Initiator:        true,
+		StaticKeypair:    dhI,
+		EphemeralKeypair: preE,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hsR, err := NewHandshakeState(Config{
+		CipherSuite:   cs,
+		Pattern:       pattern,
+		Initiator:     false,
+		PeerEphemeral: preE.Public,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origRE := hsR.PeerEphemeral()
+	origCopy := append([]byte(nil), origRE...)
+
+	// Send a message with distinct e bytes that fails on truncated s.
+	bad := bytes.Repeat([]byte{0xaa}, cs.DHLen()+5)
+	if _, _, _, err := hsR.ReadMessage(nil, bad); err == nil {
+		t.Fatal("expected error for truncated message")
+	}
+	if !bytes.Equal(hsR.PeerEphemeral(), origCopy) {
+		t.Fatalf("PeerEphemeral not restored after rollback: got %x want %x", hsR.PeerEphemeral(), origCopy)
+	}
+	if !bytes.Equal(origRE, origCopy) {
+		t.Fatalf("pre-existing PeerEphemeral backing slice was mutated in place")
+	}
+
+	msg, cs1i, cs2i, err := hsI.WriteMessage(nil, []byte("ok"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt, cs1r, cs2r, err := hsR.ReadMessage(nil, msg)
+	if err != nil || !bytes.Equal(pt, []byte("ok")) {
+		t.Fatalf("real message failed after rollback: pt=%q err=%v", pt, err)
+	}
+	if !bytes.Equal(origRE, origCopy) {
+		t.Fatalf("pre-existing PeerEphemeral backing slice was mutated on commit")
 	}
 	assertTransportWorks(t, cs1i, cs2i, cs1r, cs2r)
 }
